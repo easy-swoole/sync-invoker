@@ -13,6 +13,7 @@ class Config extends SplBean
     protected string $serverName = 'EasySwoole';
     protected int $workerNum = 3;
     protected int $maxExecuteNum = 0;
+    protected int $watchdogInterval = 50;
     protected string $tempDir;
     protected AbstractDriver $driver;
     /** @var callable|null */
@@ -29,6 +30,19 @@ class Config extends SplBean
             throw new \InvalidArgumentException('workerNum must be between 1 and ' . WorkerPool::CAPACITY);
         }
         $this->workerNum = $workerNum;
+    }
+
+    public function getWatchdogInterval(): int
+    {
+        return $this->watchdogInterval;
+    }
+
+    public function setWatchdogInterval(int $watchdogInterval): void
+    {
+        if ($watchdogInterval < 1 || $watchdogInterval > 0x7fffffff) {
+            throw new \InvalidArgumentException('watchdogInterval must be between 1 and 2147483647 milliseconds');
+        }
+        $this->watchdogInterval = $watchdogInterval;
     }
 
     public function getMaxExecuteNum(): int
@@ -96,6 +110,10 @@ class Config extends SplBean
         if (array_key_exists('maxExecuteNum', $data)) {
             $this->setMaxExecuteNum($data['maxExecuteNum']);
             unset($data['maxExecuteNum']);
+        }
+        if (array_key_exists('watchdogInterval', $data)) {
+            $this->setWatchdogInterval($data['watchdogInterval']);
+            unset($data['watchdogInterval']);
         }
         return parent::restore($data);
     }

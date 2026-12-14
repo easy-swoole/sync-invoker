@@ -8,6 +8,7 @@ use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Exception\Exception;
 use EasySwoole\SyncInvoker\Process\TaskRegistry;
+use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerPool;
 use Swoole\Server;
@@ -88,6 +89,8 @@ class SyncInvoker
         foreach ($this->__generateWorkerProcess() as $worker) {
             $server->addProcess($worker->getProcess());
         }
+        $watchdog = new Watchdog($this->config, $this->workerTable, $this->tasks);
+        $server->addProcess($watchdog->getProcess());
         $this->hasAttach = true;
     }
 }

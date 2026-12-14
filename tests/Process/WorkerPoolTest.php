@@ -4,6 +4,7 @@ namespace EasySwoole\SyncInvoker\Tests\Process;
 
 use EasySwoole\SyncInvoker\Process\TaskRegistry;
 use EasySwoole\SyncInvoker\Process\WorkerPool;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\TestCase;
 use Swoole\Table;
 
@@ -51,7 +52,7 @@ final class WorkerPoolTest extends TestCase
         $tasks = new TaskRegistry(2);
         $pool = new WorkerPool($this->table, $tasks);
         $id = $tasks->nextId();
-        self::assertTrue($tasks->start(0, $id));
+        self::assertTrue($tasks->start(0, $id, Deadline::after(1.0)));
         $pool->register(0, getmypid() + 1);
         self::assertNotNull($tasks->claimTimeout(0, $id, $this->table));
         self::assertSame(1, $pool->select([0, 1]));

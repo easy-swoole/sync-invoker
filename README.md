@@ -11,8 +11,8 @@
 
 ## 工作原理
 
-1. `SyncInvoker` 创建多个自定义进程，每个进程监听独立的 Unix Socket。
-2. 每个进程串行执行一个同步阻塞任务。
+1. 每个 `SyncInvoker` 挂载 `workerNum` 个同步 worker 和一个独立的 Watchdog 进程。每个同步 worker 监听独立的 Unix Socket。
+2. 每个同步 worker 串行执行阻塞任务。
 3. 每个 worker 成功监听 Socket 后，在共享 `Swoole\Table` 中登记 PID，并维护自己的 `isAvailable` 状态。
 4. 客户端优先随机选择一个空闲 worker。全部繁忙时，随机选择一个已启动的 worker 投递。
 5. 命令、参数和截止时间 `expireTime` 通过 Unix Socket 发送。等待中的连接由该 worker 的 Socket 队列承接。
@@ -26,7 +26,7 @@
 - `src/SyncInvoker.php` 和 `src/Config.php` 提供服务挂载和配置入口。
 - `src/Client/` 管理调用、超时和返回状态。
 - `src/Driver/` 提供业务方法分发和生命周期钩子。
-- `src/Process/` 管理 worker 注册、选择、串行执行、任务 ID 和进程回收。
+- `src/Process/` 管理 worker 注册、选择、串行执行、超时监控和进程回收。
 - `src/Protocol/` 定义命令和数据包格式。
 - `src/Transport/` 封装 Unix Socket 客户端和两端共用的读包逻辑。
 - `src/Support/Deadline.php` 用单调时钟计算剩余时间。
@@ -162,15 +162,22 @@ $result = $invoker->invoke(0.5)->limitWorkerLife()->blockingTask();
 只有同步接收（`asyncAccept=false`）的 worker 能执行这类请求。若 worker 启用了异步接收，
 它会在进入 Driver 前拒绝请求，客户端收到 `TransportError`。
 
-调用方检测到超时时，只有本次任务 ID 仍登记在该 worker 上，并且调用方成功将它原子地标为待终止，
-调用方进程才会向该 worker 发送 `SIGKILL`。任务 ID 从进入 Driver 前一直保留到响应序列化结束，在写回 Socket 前清除。
-因此，响应对象的 `__serialize()` 阻塞时仍可触发强杀。请求还在排队、正在写回响应或 worker 已开始下一笔任务时，
-本次超时不会触发强杀。超时处理依赖调用方运行，调用方进程退出或调度阻塞会影响信号发送。
+客户端用完预算后关闭连接并返回 `Timeout`。**由独立的 Watchdog 进程发送 `SIGKILL`**。
+发起调用的业务 worker 即使意外退出或调度阻塞，也不影响 Watchdog 监控已经登记的任务。
+调用方断开连接不会立即取消任务。已经投递、仍在排队的请求轮到执行时，若未过期，仍可能执行。
 
-任务登记使用一个共享序号和每个 worker 一个可复用的原子整数，不保留历史任务。任务完成或抛出异常时会清除登记。
-worker 正常退出时清空自己的槽位。被强杀时无法执行清理，由替代进程在启动时重置该槽位。共享序号继续递增，防止迟到的超时操作匹配新任务。
+Watchdog 默认每 **50ms** 扫描一次。可以在挂载前用 `$config->setWatchdogInterval(20)` 调整为每 20ms 扫描一次。
+扫描间隔不改变客户端的超时预算。以 0.5 秒超时为例，Watchdog 通常在调用开始约 0.5 到 0.55 秒时发现超时，
+系统调度可能带来额外延迟。如果任务在超时后、下次扫描前结束并清除了登记，worker 会继续服务。
 
-发起强杀的调用返回 `Timeout`。旧 worker 上的其他排队连接会断开，库不会自动重投。
+只有开启 `limitWorkerLife()` 的调用才登记任务 ID 和截止时间。登记覆盖 Driver 执行和响应序列化，
+在写回 Socket 前清除。Watchdog 发现过期任务后，会再次核对任务 ID 并原子地标记为待终止，成功后才发送信号。
+排队任务超时不会终止正在执行其他任务的 worker，迟到的扫描结果也不会终止下一笔任务。
+
+任务登记使用一个共享序号和每个 worker 两个可复用的原子整数，分别保存任务 ID 和截止时间，不保留历史任务。
+任务完成、抛出异常或 worker 正常退出时会清理登记。被强杀时由替代进程在启动时重置自己的槽位。
+
+被强杀的 worker 上的其他排队连接会断开，库不会自动重投。
 Swoole Server 会拉起替代进程，日志中可能出现 `signal=9`。强杀会跳过 worker 内的 `finally`、
 析构函数和 shutdown 回调，已经产生的业务副作用可能保留。
 
@@ -258,6 +265,7 @@ $config = new Config();
 $config->setServerName('EasySwoole');
 $config->setWorkerNum(3);
 $config->setMaxExecuteNum(1000);
+$config->setWatchdogInterval(50); // 单位为毫秒，默认 50，必须为正整数。
 $config->setTempDir(sys_get_temp_dir());
 $config->setDriver(new Driver());
 $config->setOnWorkerStart(static function (Worker $worker): void {
@@ -276,7 +284,7 @@ Socket 文件名为 `SyncInvoker.<serverName>.<workerIndex>.sock`。
 
 ## Worker 信息
 
-`workerInfo()` 返回共享表中已经启动的 worker 进程信息：
+`workerInfo()` 只返回已经登记的同步 worker，不包含 Watchdog。
 
 ```php
 $workers = $invoker->workerInfo();

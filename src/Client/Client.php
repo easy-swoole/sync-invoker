@@ -57,12 +57,7 @@ class Client
                 ? $this->timeoutResponse()
                 : new Response(ResponseStatus::TransportError, msg: 'Could not encode request');
         }
-        $response = $this->exchange($workerId, $packet, $deadline);
-        $taskId = $command->getTaskId();
-        if ($taskId !== null && $response->status === ResponseStatus::Timeout) {
-            $this->pool->terminateIfRunning($workerId, $taskId);
-        }
-        return $response;
+        return $this->exchange($workerId, $packet, $deadline);
     }
 
     private function exchange(int $workerId, string $packet, Deadline $deadline): Response

@@ -14,6 +14,7 @@ use EasySwoole\SyncInvoker\Transport\UnixClient;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerPool;
 use EasySwoole\SyncInvoker\Process\TaskRegistry;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
@@ -208,11 +209,11 @@ final class WorkerQueueTest extends TestCase
             }
 
             // Leave a registration behind to exercise the worker's shutdown path.
-            self::assertTrue($tasks->start(0, $tasks->nextId()));
+            self::assertTrue($tasks->start(0, $tasks->nextId(), Deadline::after(1.0)));
         });
 
         $next = $registry->nextId();
-        self::assertTrue($registry->start(0, $next));
+        self::assertTrue($registry->start(0, $next, Deadline::after(1.0)));
         self::assertTrue($registry->finish(0, $next));
     }
 

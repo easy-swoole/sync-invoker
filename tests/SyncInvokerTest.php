@@ -110,6 +110,24 @@ final class SyncInvokerTest extends TestCase
         new Config(['workerNum' => 257]);
     }
 
+    public function testWatchdogIntervalIsInMillisecondsAndMustBePositive(): void
+    {
+        $config = new Config();
+        self::assertSame(50, $config->getWatchdogInterval());
+        $config->setWatchdogInterval(20);
+        self::assertSame(20, $config->getWatchdogInterval());
+        self::assertSame(100, (new Config(['watchdogInterval' => 100]))->getWatchdogInterval());
+
+        try {
+            $config->setWatchdogInterval(0);
+            self::fail('Expected a positive watchdog interval');
+        } catch (\InvalidArgumentException) {
+            self::assertSame(20, $config->getWatchdogInterval());
+        }
+        $this->expectException(\InvalidArgumentException::class);
+        new Config(['watchdogInterval' => -1]);
+    }
+
     public function testGeneratedWorkersDisableAsyncAccept(): void
     {
         $invoker = new SyncInvoker();

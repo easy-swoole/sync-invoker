@@ -6,18 +6,138 @@ use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
+use EasySwoole\SyncInvoker\Process\TaskRegistry;
+use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\SyncInvoker;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
-use PHPUnit\Framework\Attributes\RunInSeparateProcess;
+use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 use Swoole\Atomic\Long;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Swoole\Process;
+use Swoole\Table;
 
+#[RunTestsInSeparateProcesses]
+#[PreserveGlobalState(false)]
 final class WorkerLifeTest extends TestCase
 {
+    private string $directory;
+    private string $path;
+    private Table $table;
+    private TaskRegistry $tasks;
+    private BlockingDriver $driver;
+    private int $workerPid;
+    private Watchdog $watchdog;
+    /** @var array<int, true> */
+    private array $children = [];
+
+    protected function setUp(): void
+    {
+        $this->directory = sys_get_temp_dir() . '/si-' . bin2hex(random_bytes(5));
+        self::assertTrue(mkdir($this->directory, 0700));
+        $config = new Config(['tempDir' => $this->directory, 'serverName' => 'Life', 'workerNum' => 1]);
+        $this->driver = new BlockingDriver();
+        $config->setDriver($this->driver);
+        [$worker] = (new SyncInvoker($config))->__generateWorkerProcess();
+        $this->path = $worker->getConfig()->getSocketFile();
+        $this->table = $worker->getArg()['workerTable'];
+        $this->tasks = $worker->getArg()['tasks'];
+        $this->watchdog = new Watchdog($config, $this->table, $this->tasks);
+
+        $this->workerPid = $this->startChild($worker->getProcess());
+        $deadline = hrtime(true) + 2_000_000_000;
+        while (!$this->table->exists('0') && hrtime(true) < $deadline) {
+            usleep(1000);
+        }
+        self::assertSame($this->workerPid, $this->table->get('0', 'pId'));
+        self::assertFileExists($this->path);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->children as $pid => $_) {
+            Process::kill($pid, SIGKILL);
+        }
+        while ($this->children && ($exit = Process::wait()) !== false) {
+            unset($this->children[$exit['pid']]);
+        }
+        if (file_exists($this->path)) {
+            unlink($this->path);
+        }
+        rmdir($this->directory);
+    }
+
+    private function startChild(Process $process): int
+    {
+        $pid = $process->start();
+        self::assertGreaterThan(1, $pid);
+        $this->children[$pid] = true;
+        return $pid;
+    }
+
+    private function assertKilled(int $pid): void
+    {
+        $deadline = hrtime(true) + 2_000_000_000;
+        do {
+            $exit = Process::wait(false);
+            if ($exit !== false) {
+                unset($this->children[$exit['pid']]);
+                self::assertSame($pid, $exit['pid']);
+                self::assertSame(SIGKILL, $exit['signal']);
+                return;
+            }
+            usleep(1000);
+        } while (hrtime(true) < $deadline);
+        self::fail("Process {$pid} did not exit");
+    }
+
+    private function client(float $timeout): Client
+    {
+        return new Client([$this->path], $this->table, $timeout, $this->tasks);
+    }
+
+    public function testWatchdogKillsExpiredTaskEvenIfCallerDied(): void
+    {
+        $this->startChild($this->watchdog->getProcess());
+        $client = $this->client(0.5)->limitWorkerLife();
+        $caller = new Process(static function () use ($client): void {
+            $client->hold();
+        }, false, 0, true);
+        $pid = $this->startChild($caller);
+        $deadline = hrtime(true) + 1_000_000_000;
+        while (!$this->driver->started->get() && hrtime(true) < $deadline) {
+            usleep(1000);
+        }
+        self::assertSame(1, $this->driver->started->get());
+        self::assertTrue(Process::kill($pid, SIGKILL));
+        $this->assertKilled($pid);
+        self::assertFalse($this->tasks->isTerminating(0));
+        $this->assertKilled($this->workerPid);
+        self::assertTrue($this->tasks->isTerminating(0));
+    }
+
+    public function testClientOnlyDisconnectsAndReplacementWatchdogRetriesInterruptedClaim(): void
+    {
+        // Simulate a gap between watchdog processes while the synchronous worker is blocked.
+        $client = $this->client(0.2)->limitWorkerLife();
+        $reply = null;
+        Coroutine\run(static function () use ($client, &$reply): void {
+            $reply = $client->hold();
+        });
+        self::assertSame(ResponseStatus::Timeout, $reply->status);
+        self::assertSame(1, $this->driver->started->get());
+        $expired = iterator_to_array($this->tasks->expired(hrtime(true)));
+        self::assertArrayHasKey(0, $expired);
+        self::assertSame($this->workerPid, $this->tasks->claimTimeout(0, $expired[0], $this->table));
+        self::assertTrue($this->tasks->isTerminating(0));
+
+        // The old watchdog claimed the task but did not send its signal.
+        $this->startChild($this->watchdog->getProcess());
+        $this->assertKilled($this->workerPid);
+    }
+
     public static function blockingStages(): array
     {
         return [
@@ -27,81 +147,37 @@ final class WorkerLifeTest extends TestCase
     }
 
     #[DataProvider('blockingStages')]
-    #[RunInSeparateProcess]
-    #[PreserveGlobalState(false)]
     public function testOnlyTimeoutOfRunningCallKillsTheChildProcess(string $action): void
     {
-        $directory = sys_get_temp_dir() . '/si-' . bin2hex(random_bytes(5));
-        $config = new Config();
-        $config->setTempDir($directory);
-        $config->setServerName('Life');
-        $config->setWorkerNum(1);
-        $driver = new BlockingDriver();
-        $config->setDriver($driver);
-        [$worker] = (new SyncInvoker($config))->__generateWorkerProcess();
-        $path = $worker->getConfig()->getSocketFile();
-        $args = $worker->getArg();
-        $table = $args['workerTable'];
-        $tasks = $args['tasks'];
-        self::assertTrue(mkdir($directory, 0700));
-        $pid = $worker->getProcess()->start();
-        $exit = false;
-        try {
-            self::assertGreaterThan(1, $pid);
-            $deadline = hrtime(true) / 1e9 + 2;
-            while (!$table->exists('0') && hrtime(true) / 1e9 < $deadline) {
-                usleep(1000);
-            }
-            self::assertSame($pid, $table->get('0', 'pId'));
-            self::assertFileExists($path);
-            $failure = null;
-            Coroutine\run(static function () use ($path, $table, $tasks, $driver, $pid, $action, &$failure): void {
-                try {
-                    $first = (new Client([$path], $table, 3.0, $tasks))->limitWorkerLife();
-                    $short = (new Client([$path], $table, 0.2, $tasks))->limitWorkerLife();
-                    $reply = new Channel(1);
-                    Coroutine::create(static fn () => $reply->push($first->hold()));
+        $this->startChild($this->watchdog->getProcess());
+        $failure = null;
+        Coroutine\run(function () use ($action, &$failure): void {
+            try {
+                $first = $this->client(3.0)->limitWorkerLife();
+                $short = $this->client(0.2)->limitWorkerLife();
+                $reply = new Channel(1);
+                Coroutine::create(static fn () => $reply->push($first->hold()));
 
-                    $deadline = hrtime(true) / 1e9 + 1;
-                    while (!$driver->started->get() && hrtime(true) / 1e9 < $deadline) {
-                        Coroutine::sleep(0.001);
-                    }
-                    self::assertSame(1, $driver->started->get());
-                    self::assertSame(ResponseStatus::Timeout, $short->hold()->status);
-                    $driver->release->set(1);
-                    self::assertSame($pid, $reply->pop(1.0)->result);
+                $deadline = hrtime(true) + 1_000_000_000;
+                while (!$this->driver->started->get() && hrtime(true) < $deadline) {
+                    Coroutine::sleep(0.001);
+                }
+                self::assertSame(1, $this->driver->started->get());
+                self::assertSame(ResponseStatus::Timeout, $short->hold()->status);
+                $this->driver->release->set(1);
+                self::assertSame($this->workerPid, $reply->pop(1.0)->result);
 
-                    $driver->release->set(0);
-                    self::assertSame(ResponseStatus::Timeout, $short->{$action}()->status);
-                    self::assertSame(2, $driver->started->get());
-                } catch (\Throwable $error) {
-                    $failure = $error;
-                }
-            });
-            if ($failure !== null) {
-                throw $failure;
+                $this->driver->release->set(0);
+                self::assertSame(ResponseStatus::Timeout, $short->{$action}()->status);
+                self::assertSame(2, $this->driver->started->get());
+            } catch (\Throwable $error) {
+                $failure = $error;
             }
-            $deadline = hrtime(true) / 1e9 + 2;
-            do {
-                $exit = Process::wait(false);
-                if ($exit !== false) {
-                    break;
-                }
-                usleep(1000);
-            } while (hrtime(true) / 1e9 < $deadline);
-            self::assertNotFalse($exit);
-            self::assertSame($pid, $exit['pid']);
-            self::assertSame(SIGKILL, $exit['signal']);
-        } finally {
-            if ($pid > 1 && $exit === false && Process::wait(false) === false) {
-                Process::kill($pid, SIGKILL);
-                Process::wait();
-            }
-            if (file_exists($path)) {
-                unlink($path);
-            }
-            rmdir($directory);
+        });
+        if ($failure !== null) {
+            throw $failure;
         }
+        $this->assertKilled($this->workerPid);
     }
 }
 

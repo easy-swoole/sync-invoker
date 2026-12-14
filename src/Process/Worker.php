@@ -118,7 +118,7 @@ class Worker extends AbstractUnixProcess
     {
         $taskId = $command->getTaskId();
         if ($taskId !== null && (
-            $this->getConfig()->isAsyncCallback() || !$this->tasks?->start($this->workerIndex, $taskId)
+            $this->getConfig()->isAsyncCallback() || !$this->tasks?->start($this->workerIndex, $taskId, $deadline)
         )) {
             return Protocol::pack(Protocol::LIFE_LIMIT_UNAVAILABLE);
         }

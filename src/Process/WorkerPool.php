@@ -4,7 +4,6 @@ namespace EasySwoole\SyncInvoker\Process;
 
 use EasySwoole\SyncInvoker\Support\Deadline;
 use Swoole\Coroutine;
-use Swoole\Process;
 use Swoole\Table;
 
 final class WorkerPool
@@ -79,23 +78,5 @@ final class WorkerPool
         }
         $candidates = $idle ?: $busy;
         return $candidates === [] ? null : $candidates[array_rand($candidates)];
-    }
-
-    public function terminateIfRunning(int $workerId, int $taskId): bool
-    {
-        $pid = $this->tasks?->claimTimeout($workerId, $taskId, $this->table);
-        if ($pid === null) {
-            return false;
-        }
-
-        $sent = false;
-        try {
-            $sent = Process::kill($pid, SIGKILL);
-            return $sent;
-        } finally {
-            if (!$sent) {
-                $this->tasks->cancelTermination($workerId, $taskId);
-            }
-        }
     }
 }
