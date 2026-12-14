@@ -4,13 +4,12 @@
 namespace EasySwoole\SyncInvoker;
 
 
-use EasySwoole\Component\Process\Config as ProcessConfig;
+use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Exception\Exception;
 use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
-use EasySwoole\SyncInvoker\Transport\UnixListener;
 use Swoole\Server;
 use Swoole\Table;
 
@@ -22,7 +21,6 @@ class SyncInvoker
 
     protected Table $workerTable;
     private WorkerRegistry $registry;
-    private UnixListener $listener;
 
     public function __construct(?Config $config = null)
     {
@@ -37,24 +35,30 @@ class SyncInvoker
 
     public function workerInfo(): array
     {
-        return iterator_to_array($this->workerTable, false);
+        $rows = [];
+        foreach ($this->workerTable as $id => $row) {
+            if (isset($this->registry)) {
+                $row['isAvailable'] = (int) $this->registry->slot((int) $id)->isIdle();
+            }
+            $rows[] = $row;
+        }
+        return $rows;
     }
 
     /** @internal Generate all worker processes before the server forks. */
     public function __generateWorkerProcess(): array
     {
-        $workerNum = $this->config->getWorkerNum();
-        $this->listener ??= new UnixListener($this->getSocket());
-        $this->registry ??= new WorkerRegistry($this->workerTable, $workerNum);
+        $this->registry ??= new WorkerRegistry($this->workerTable, $this->socketPaths($this->config->getWorkerNum()));
         $workers = [];
-        for ($i = 0; $i < $workerNum; ++$i) {
-            $config = new ProcessConfig();
+        foreach ($this->registry->slots() as $i => $slot) {
+            $config = new UnixProcessConfig();
+            $config->setSocketFile($slot->socketPath);
+            $config->setAsyncCallback(false);
             $config->setProcessGroup("{$this->config->getServerName()}.SyncInvoker");
             $config->setProcessName("{$this->config->getServerName()}.SyncInvoker.Worker.{$i}");
             $config->setArg([
                 'workerIndex' => $i,
                 'workerTable' => $this->workerTable,
-                'listener' => $this->listener,
                 'registry' => $this->registry,
                 'config' => $this->config
             ]);
@@ -71,14 +75,26 @@ class SyncInvoker
         if (!$this->hasAttach) {
             throw new Exception('SyncInvoker must be attached to server before invoke');
         }
-        return new Client($this->listener->path, timeout: $timeout);
+        return new Client($this->registry, $timeout);
     }
 
-    private function getSocket(): string
+    /** @return list<string> */
+    private function socketPaths(int $count): array
     {
-        // Each launch owns its path, even if another server is still draining.
+        $dir = $this->config->getTempDir();
+        if (!is_dir($dir) || !is_writable($dir)) {
+            throw new \RuntimeException("Could not listen in Unix socket directory {$dir}");
+        }
         $suffix = bin2hex(random_bytes(4));
-        return "{$this->config->getTempDir()}/SyncInvoker.{$this->config->getServerName()}.{$suffix}.sock";
+        $paths = [];
+        for ($i = 0; $i < $count; ++$i) {
+            $path = "{$dir}/SyncInvoker.{$this->config->getServerName()}.{$suffix}.{$i}.sock";
+            if (strlen($path) > (PHP_OS_FAMILY === 'Linux' ? 107 : 103)) {
+                throw new \InvalidArgumentException("Unix socket path is too long: {$path}");
+            }
+            $paths[] = $path;
+        }
+        return $paths;
     }
 
     public function attachServer(Server $server): void

@@ -11,6 +11,7 @@ use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\SyncInvoker;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -54,7 +55,7 @@ final class WorkerLifeTest extends TestCase
         $config->setDriver($this->driver);
         $this->invoker = new SyncInvoker($config);
         [$worker] = $this->invoker->__generateWorkerProcess();
-        $this->path = $worker->getArg()['listener']->path;
+        $this->path = $worker->getConfig()->getSocketFile();
         $this->table = $worker->getArg()['workerTable'];
         $this->registry = $worker->getArg()['registry'];
         $this->watchdog = new Watchdog($config, $this->registry);
@@ -76,8 +77,8 @@ final class WorkerLifeTest extends TestCase
         while ($this->children && ($exit = Process::wait()) !== false) {
             unset($this->children[$exit['pid']]);
         }
-        if (isset($this->path) && file_exists($this->path)) {
-            unlink($this->path);
+        foreach (glob($this->directory . '/*.sock') as $path) {
+            unlink($path);
         }
         rmdir($this->directory);
     }
@@ -109,7 +110,7 @@ final class WorkerLifeTest extends TestCase
 
     private function client(float $timeout): Client
     {
-        return new Client($this->path, timeout: $timeout);
+        return new Client($this->registry, $timeout);
     }
 
     /** @return resource A fully sent request whose response has not yet been read. */
@@ -117,6 +118,7 @@ final class WorkerLifeTest extends TestCase
     {
         $command = new Command();
         $command->setAction($action);
+        $command->setReservationId($this->registry->slot(0)->reserve(Deadline::after($timeout)));
         $command->setExpireTime(hrtime(true) / 1e9 + $timeout);
         $command->setLimitWorkerLife($limited);
         $stream = stream_socket_client('unix://' . $this->path, $errno, $error, 1);
@@ -144,16 +146,46 @@ final class WorkerLifeTest extends TestCase
         self::assertSame(1, $this->driver->started->get());
     }
 
-    public function testSecondWorkerCanTakeAConnectionAlreadyQueuedWhileFirstIsBusy(): void
+    private function startWaitingCaller(): Long
+    {
+        $client = $this->client(3.0);
+        $result = new Long();
+        $this->startChild(new Process(static function () use ($client, $result): void {
+            Coroutine::create(static function () use ($client, $result): void {
+                $reply = $client->pid();
+                $result->set($reply->result ?? -2);
+            });
+            // create() returned only after the caller yielded while trying to reserve.
+            $result->cmpset(0, -1);
+        }, false, 0, true));
+        $deadline = hrtime(true) + 1_000_000_000;
+        while ($result->get() === 0 && hrtime(true) < $deadline) {
+            usleep(1000);
+        }
+        self::assertSame(-1, $result->get());
+        return $result;
+    }
+
+    private function assertHandledBy(int $pid, Long $result): void
+    {
+        $deadline = hrtime(true) + 3_000_000_000;
+        while ($result->get() === -1 && hrtime(true) < $deadline) {
+            usleep(1000);
+        }
+        self::assertSame($pid, $result->get());
+    }
+
+    public function testSecondWorkerCanTakeAWaitingCallWhileFirstIsBusy(): void
     {
         $this->startServer(workerNum: 2);
         $first = $this->enqueue('hold');
         $this->waitForBlockedWorker();
-        $queued = $this->enqueue('pid');
+        $queued = $this->startWaitingCaller();
         $second = $this->invoker->__generateWorkerProcess()[1];
         $pid = $this->startChild($second->getProcess());
-        self::assertSame($pid, $this->responsePid($queued));
-        self::assertSame(0, $this->table->get('0', 'isAvailable'));
+        $this->assertHandledBy($pid, $queued);
+        $rows = array_column($this->invoker->workerInfo(), 'isAvailable', 'pId');
+        self::assertSame(0, $rows[$this->workerPid]);
         $this->driver->release->set(1);
         self::assertSame($this->workerPid, $this->responsePid($first));
     }
@@ -168,7 +200,7 @@ final class WorkerLifeTest extends TestCase
     }
 
     #[DataProvider('exitScenarios')]
-    public function testPendingConnectionSurvivesWorkerExit(string $scenario): void
+    public function testWaitingCallerSurvivesWorkerExit(string $scenario): void
     {
         $this->startServer(maxExecuteNum: $scenario === 'recycle' ? 1 : 0);
         $limited = $scenario === 'watchdog';
@@ -177,7 +209,7 @@ final class WorkerLifeTest extends TestCase
         }
         $first = $this->enqueue('hold', $limited ? 0.4 : 3.0, $limited);
         $this->waitForBlockedWorker();
-        $queued = $this->enqueue('pid');
+        $queued = $this->startWaitingCaller();
         if ($scenario === 'recycle') {
             $this->driver->release->set(1);
             self::assertSame($this->workerPid, $this->responsePid($first));
@@ -193,10 +225,32 @@ final class WorkerLifeTest extends TestCase
         $replacement = $this->invoker->__generateWorkerProcess()[0];
         $newPid = $this->startChild($replacement->getProcess());
         self::assertNotSame($this->workerPid, $newPid);
-        self::assertSame($newPid, $this->responsePid($queued));
-        if ($scenario === 'recycle') {
-            $this->assertExit($newPid, 0);
+        $this->assertHandledBy($newPid, $queued);
+    }
+
+    public function testWatchdogReclaimsReservationAfterCallerDiesBeforeConnecting(): void
+    {
+        $this->startServer();
+        $this->startChild($this->watchdog->getProcess());
+        $slot = $this->registry->slot(0);
+        $caller = new Process(static function () use ($slot): void {
+            $slot->reserve(Deadline::after(5.0));
+            sleep(4);
+        }, false, 0);
+        $pid = $this->startChild($caller);
+        $deadline = hrtime(true) + 1_000_000_000;
+        while ($slot->isIdle() && hrtime(true) < $deadline) {
+            usleep(1000);
         }
+        self::assertFalse($slot->isIdle());
+        self::assertSame(0, $this->invoker->workerInfo()[0]['isAvailable']);
+        self::assertTrue(Process::kill($pid, SIGKILL));
+        $this->assertExit($pid);
+        $reply = null;
+        Coroutine\run(function () use (&$reply): void {
+            $reply = $this->client(1.5)->pid();
+        });
+        self::assertSame($this->workerPid, $reply->result);
     }
 
     public function testWatchdogKillsExpiredTaskEvenIfCallerDied(): void

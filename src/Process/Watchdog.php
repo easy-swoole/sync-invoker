@@ -32,7 +32,9 @@ final class Watchdog extends AbstractProcess
 
     private function scan(): void
     {
-        foreach ($this->registry->expired(hrtime(true)) as $workerId => $taskId) {
+        $now = hrtime(true);
+        $this->registry->reclaimReservations($now);
+        foreach ($this->registry->expired($now) as $workerId => $taskId) {
             $pid = $this->registry->claimTimeout($workerId, $taskId);
             if ($pid === null) {
                 continue;

@@ -2,51 +2,63 @@
 
 namespace EasySwoole\SyncInvoker\Process;
 
-use EasySwoole\Component\Process\AbstractProcess;
+use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\PacketReader;
-use EasySwoole\SyncInvoker\Transport\UnixListener;
 use Swoole\Coroutine\Socket;
+use Swoole\Event;
 use Swoole\Process;
 
-class Worker extends AbstractProcess
+class Worker extends AbstractUnixProcess
 {
     private Config $config;
     private WorkerRegistry $registry;
     private int $workerIndex;
     private int $executed = 0;
     private bool $retiring = false;
-    private bool $stopping = false;
+    private WorkerSlot $slot;
 
     public function run(mixed $arg): void
     {
         $this->config = $arg['config'];
         $this->workerIndex = $arg['workerIndex'];
         $this->registry = $arg['registry'];
-        /** @var UnixListener $listener */
-        $listener = $arg['listener'];
-
-        // A killed worker never ran its cleanup. Reset its slot before publishing a new PID.
+        $this->slot = $this->registry->slot($this->workerIndex);
         $this->registry->unregister($this->workerIndex);
         $onStart = $this->config->getOnWorkerStart();
         if ($onStart !== null) {
             $onStart($this);
         }
+        if ($this->isShutDown) {
+            return;
+        }
 
-        $this->registry->register($this->workerIndex, getmypid());
+        $path = $this->getConfig()->getSocketFile();
+        if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
+            throw new \RuntimeException("Refusing to replace non-socket file {$path}");
+        }
+        $mask = umask(0177);
         try {
-            while (!$this->stopping && !$this->retiring) {
-                $socket = $listener->accept();
-                if ($socket !== false) {
-                    $this->onAccept($socket);
+            // AbstractUnixProcess sets socketServer after listen(), then yields in accept().
+            Event::defer(function () use (&$mask): void {
+                if ($mask !== null) {
+                    umask($mask);
+                    $mask = null;
                 }
-            }
+                if (!$this->isShutDown && isset($this->socketServer)) {
+                    $this->registry->register($this->workerIndex, getmypid());
+                }
+            });
+            parent::run($arg);
         } finally {
+            if ($mask !== null) {
+                umask($mask);
+            }
             $this->registry->unregister($this->workerIndex);
-            if ($this->retiring && !$this->stopping) {
+            if ($this->retiring) {
                 Process::kill(getmypid(), SIGTERM);
             }
         }
@@ -54,12 +66,18 @@ class Worker extends AbstractProcess
 
     protected function onShutDown(): void
     {
-        $this->stopping = true;
+        $this->isShutDown = true;
+        if (isset($this->slot)) {
+            $this->slot->offline();
+        }
+        if (isset($this->socketServer)) {
+            parent::onShutDown();
+        }
     }
 
     public function onAccept(Socket $socket): void
     {
-        $this->registry->setAvailable($this->workerIndex, false);
+        $accepted = false;
         try {
             $packet = PacketReader::read($socket);
             if ($packet === false) {
@@ -69,6 +87,10 @@ class Worker extends AbstractProcess
             unset($packet);
             if ($command === null) {
                 $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), 1);
+                return;
+            }
+            $accepted = $this->slot->accept($command->getReservationId());
+            if (!$accepted) {
                 return;
             }
             $expireTime = $command->getExpireTime();
@@ -85,10 +107,17 @@ class Worker extends AbstractProcess
             if ($reply !== null && $remaining > 0) {
                 $socket->sendAll($reply, $remaining);
             }
+        } catch (\Throwable $failure) {
+            // AbstractProcess rethrows unhandled errors. Never advertise a dying worker.
+            $this->slot->offline();
+            throw $failure;
         } finally {
             $socket->close();
-            if (!$this->retiring && !$this->stopping) {
-                $this->registry->setAvailable($this->workerIndex, true);
+            if ($this->retiring) {
+                $this->slot->offline();
+                $this->isShutDown = true;
+            } elseif ($accepted) {
+                $this->slot->complete();
             }
         }
     }

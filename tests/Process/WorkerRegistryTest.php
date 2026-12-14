@@ -15,14 +15,25 @@ final class WorkerRegistryTest extends TestCase
     protected function setUp(): void
     {
         $this->table = WorkerRegistry::createTable();
-        $this->registry = new WorkerRegistry($this->table, 2);
+        $this->registry = new WorkerRegistry($this->table, ['one.sock', 'two.sock']);
         $this->registry->register(0, getmypid() + 1);
         $this->registry->register(1, getmypid() + 2);
     }
 
+    public function testSocketPathAndReservationBelongToTheSameSlot(): void
+    {
+        [$first, $second] = $this->registry->slots();
+        self::assertSame('one.sock', $first->socketPath);
+        self::assertSame('two.sock', $second->socketPath);
+        self::assertNotNull($second->reserve(Deadline::after(1)));
+        self::assertTrue($this->registry->slot(0)->isIdle());
+        self::assertFalse($this->registry->slot(1)->isIdle());
+    }
+
     public function testEveryWorkerCanRegisterAtCapacity(): void
     {
-        $registry = new WorkerRegistry($this->table, WorkerRegistry::CAPACITY);
+        $paths = array_map(static fn (int $i) => "worker-{$i}.sock", range(0, WorkerRegistry::CAPACITY - 1));
+        $registry = new WorkerRegistry($this->table, $paths);
         for ($id = 0; $id < WorkerRegistry::CAPACITY; ++$id) {
             $registry->register($id, 1000 + $id);
         }

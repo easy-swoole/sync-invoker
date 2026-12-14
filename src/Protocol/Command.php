@@ -11,6 +11,17 @@ class Command
     // Absolute deadline in seconds on the local monotonic clock.
     protected ?float $expireTime = null;
     private bool $limitWorkerLife = false;
+    private int $reservationId = 0;
+
+    public function getReservationId(): int
+    {
+        return $this->reservationId;
+    }
+
+    public function setReservationId(int $reservationId): void
+    {
+        $this->reservationId = $reservationId;
+    }
 
     public function shouldLimitWorkerLife(): bool
     {

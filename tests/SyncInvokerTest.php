@@ -47,17 +47,24 @@ final class SyncInvokerTest extends TestCase
         ], $invoker->workerInfo());
     }
 
-    public function testEachInvokerOwnsOneSharedListenerEvenWithTheSameName(): void
+    public function testEveryWorkerGetsItsOwnSerialListenerEvenWithTheSameName(): void
     {
         $config = new Config(['serverName' => 'ServerA1', 'workerNum' => 2, 'tempDir' => '/tmp']);
         [$first, $second] = (new SyncInvoker($config))->__generateWorkerProcess();
         [$other] = (new SyncInvoker($config))->__generateWorkerProcess();
-        $listener = $first->getArg()['listener'];
-        self::assertSame($listener, $second->getArg()['listener']);
-        self::assertStringStartsWith('/tmp/SyncInvoker.ServerA1.', $listener->path);
-        self::assertNotSame($listener->path, $other->getArg()['listener']->path);
-        self::assertFileExists($listener->path);
-        self::assertFileExists($other->getArg()['listener']->path);
+        $path = $first->getConfig()->getSocketFile();
+        self::assertFalse($first->getConfig()->isAsyncCallback());
+        self::assertStringStartsWith('/tmp/SyncInvoker.ServerA1.', $path);
+        self::assertNotSame($path, $second->getConfig()->getSocketFile());
+        self::assertNotSame($path, $other->getConfig()->getSocketFile());
+        self::assertFileDoesNotExist($path);
+        self::assertFalse($first->getArg()['registry']->slot(0)->isIdle());
+    }
+
+    public function testLongSocketPathsAreRejectedBeforeFork(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        (new SyncInvoker(new Config(['serverName' => str_repeat('a', 120)])))->__generateWorkerProcess();
     }
 
     public function testBindFailureIsReportedBeforeFork(): void

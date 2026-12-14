@@ -1,0 +1,77 @@
+<?php
+
+namespace EasySwoole\SyncInvoker\Tests\Process;
+
+use EasySwoole\SyncInvoker\Process\WorkerSlot;
+use EasySwoole\SyncInvoker\Support\Deadline;
+use PHPUnit\Framework\TestCase;
+
+final class WorkerSlotTest extends TestCase
+{
+    public function testOfflineAndBusySlotsCannotBeReservedOrReclaimed(): void
+    {
+        $slot = new WorkerSlot('worker.sock');
+        $deadline = Deadline::after(3);
+        self::assertNull($slot->reserve($deadline));
+        $slot->ready();
+        $id = $slot->reserve($deadline);
+        self::assertNotNull($id);
+        self::assertNull($slot->reserve($deadline));
+        self::assertTrue($slot->accept($id));
+        self::assertFalse($slot->cancel($id));
+        $slot->reclaim(PHP_INT_MAX);
+        self::assertNull($slot->reserve($deadline));
+        $slot->offline();
+        $slot->complete();
+        self::assertFalse($slot->isIdle());
+    }
+
+    public function testLeaseExpiresAtEarlierOfDeliveryLimitAndCallDeadline(): void
+    {
+        $slot = new WorkerSlot('worker.sock');
+        $slot->ready();
+        $now = hrtime(true);
+        $token = $slot->reserve(Deadline::after(10.0));
+        $expires = WorkerSlot::expiresAt($token);
+        self::assertGreaterThanOrEqual($now + 499_000_000, $expires);
+        self::assertLessThanOrEqual(hrtime(true) + 500_000_000, $expires);
+        $slot->reclaim($expires - 1);
+        self::assertFalse($slot->isIdle());
+        $slot->reclaim($expires);
+        self::assertTrue($slot->isIdle());
+        $short = Deadline::after(0.1);
+        $token = $slot->reserve($short);
+        self::assertLessThanOrEqual($short->nanoseconds(), WorkerSlot::expiresAt($token));
+    }
+
+    public function testSameDeadlineCannotReviveOldTokenAfterCancellationOrRestart(): void
+    {
+        $slot = new WorkerSlot('worker.sock');
+        $slot->ready();
+        $deadline = Deadline::after(0.3);
+        $first = $slot->reserve($deadline);
+        self::assertTrue($slot->cancel($first));
+        $second = $slot->reserve($deadline);
+        $slot->offline();
+        $slot->ready();
+        $third = $slot->reserve($deadline);
+        self::assertNotSame($first, $second);
+        self::assertNotSame($second, $third);
+        self::assertFalse($slot->cancel($first));
+        self::assertFalse($slot->accept($second));
+        self::assertFalse($slot->accept(0));
+        self::assertTrue($slot->accept($third));
+        $slot->complete();
+        self::assertTrue($slot->isIdle());
+    }
+
+    public function testExpiredReservationIsRejectedBeforeWatchdogScan(): void
+    {
+        $slot = new WorkerSlot('worker.sock');
+        $slot->ready();
+        $id = $slot->reserve(Deadline::after(0.02));
+        usleep(30000);
+        self::assertFalse($slot->accept($id));
+        self::assertTrue($slot->isIdle());
+    }
+}

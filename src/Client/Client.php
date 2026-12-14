@@ -2,34 +2,21 @@
 
 namespace EasySwoole\SyncInvoker\Client;
 
+use EasySwoole\SyncInvoker\Process\WorkerRegistry;
+use EasySwoole\SyncInvoker\Process\WorkerSlot;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\UnixClient;
-use Swoole\Table;
+use Swoole\Coroutine;
 
 class Client
 {
+    private const ACQUIRE_INTERVAL = 0.05;
     private bool $limitWorkerLife = false;
-    private string $socket;
 
-    /**
-     * SyncInvoker passes one shared socket path. Accept the 2.2.5 constructor
-     * arguments for callers that instantiate Client directly.
-     * @param string|array<int, string> $sockets
-     */
-    public function __construct(
-        string|array $sockets,
-        ?Table $workerTable = null,
-        private float $timeout = 15.0
-    ) {
-        if (is_array($sockets)) {
-            if ($sockets === []) {
-                throw new \InvalidArgumentException('A Unix socket path is required');
-            }
-            $sockets = $sockets[array_rand($sockets)];
-        }
-        $this->socket = $sockets;
+    public function __construct(private WorkerRegistry $registry, private float $timeout = 15.0)
+    {
     }
 
     public function limitWorkerLife(): self
@@ -42,7 +29,49 @@ class Client
     public function __call(string $name, array $arguments): Response
     {
         $deadline = Deadline::after($this->timeout);
+        $allocation = $this->acquire($deadline);
+        if ($allocation === null) {
+            return $this->timeoutResponse();
+        }
+        [$slot, $token] = $allocation;
+        try {
+            return $this->dispatch($name, $arguments, $deadline, $slot->socketPath, $token);
+        } finally {
+            // Only a token still waiting for acceptance can be released by its caller.
+            $slot->cancel($token);
+        }
+    }
+
+    /** @return array{WorkerSlot, int}|null */
+    private function acquire(Deadline $deadline): ?array
+    {
+        $slots = $this->registry->slots();
+        $count = count($slots);
+        while (!$deadline->isExpired()) {
+            $start = random_int(0, $count - 1);
+            for ($i = 0; $i < $count; ++$i) {
+                $slot = $slots[($start + $i) % $count];
+                $token = $slot->reserve($deadline);
+                if ($token !== null) {
+                    return [$slot, $token];
+                }
+            }
+            $wait = min(self::ACQUIRE_INTERVAL, $deadline->remaining());
+            if ($wait > 0) {
+                if (Coroutine::getCid() >= 0) {
+                    Coroutine::sleep($wait);
+                } else {
+                    usleep((int) ceil($wait * 1e6));
+                }
+            }
+        }
+        return null;
+    }
+
+    private function dispatch(string $name, array $arguments, Deadline $deadline, string $path, int $token): Response
+    {
         $command = new Command();
+        $command->setReservationId($token);
         $command->setArg($arguments);
         $command->setAction($name);
         $command->setExpireTime($deadline->expireTime);
@@ -54,16 +83,19 @@ class Client
                 ? $this->timeoutResponse()
                 : new Response(ResponseStatus::TransportError, msg: 'Could not encode request');
         }
-        return $this->exchange($packet, $deadline);
+        if (!$deadline->isExpired() && WorkerSlot::expiresAt($token) <= hrtime(true)) {
+            return new Response(ResponseStatus::TransportError, msg: 'Worker reservation expired before delivery');
+        }
+        return $this->exchange($path, $packet, $deadline);
     }
 
-    private function exchange(string $packet, Deadline $deadline): Response
+    private function exchange(string $path, string $packet, Deadline $deadline): Response
     {
         $remaining = $deadline->remaining();
         if ($remaining <= 0) {
             return $this->timeoutResponse();
         }
-        $client = new UnixClient($this->socket, $remaining);
+        $client = new UnixClient($path, $remaining);
         try {
             if (!$client->isConnected()) {
                 return $this->socketFailure($client, $deadline, 'connect');

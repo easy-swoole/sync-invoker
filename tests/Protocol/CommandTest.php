@@ -12,6 +12,7 @@ final class CommandTest extends TestCase
         $command = new Command();
         self::assertFalse($command->shouldLimitWorkerLife());
         $command->setLimitWorkerLife(true);
+        $command->setReservationId(123456789123456);
         $command->setAction('blockingTask');
         $command->setArg(['value']);
         $command->setExpireTime(123.5);
@@ -22,6 +23,7 @@ final class CommandTest extends TestCase
         self::assertSame('blockingTask', $copy->getAction());
         self::assertSame(['value'], $copy->getArg());
         self::assertTrue($copy->shouldLimitWorkerLife());
+        self::assertSame(123456789123456, $copy->getReservationId());
         self::assertSame(123.5, $copy->getExpireTime());
     }
 }

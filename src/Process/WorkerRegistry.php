@@ -12,6 +12,8 @@ final class WorkerRegistry
     public const CAPACITY = 256;
     private const IDLE = 0;
 
+    /** @var list<WorkerSlot> */
+    private array $slots = [];
     /** @var array<int, Long> Worker-local sequences survive child restarts. */
     private array $sequences = [];
     /** @var array<int, Long> Zero is idle, a positive ID is running, and its negative reserves termination. */
@@ -19,13 +21,24 @@ final class WorkerRegistry
     /** @var array<int, Long> Absolute monotonic time in nanoseconds. */
     private array $deadlines = [];
 
-    public function __construct(private Table $table, int $workerNum)
+    /** @param list<string> $socketPaths */
+    public function __construct(private Table $table, array $socketPaths)
     {
-        for ($i = 0; $i < $workerNum; ++$i) {
-            $this->sequences[$i] = new Long();
-            $this->running[$i] = new Long(self::IDLE);
-            $this->deadlines[$i] = new Long(0);
+        if (!$socketPaths || count($socketPaths) > self::CAPACITY) {
+            throw new \InvalidArgumentException('Worker count must be between 1 and ' . self::CAPACITY);
         }
+        foreach ($socketPaths as $path) {
+            $this->slots[] = new WorkerSlot($path);
+            $this->sequences[] = new Long();
+            $this->running[] = new Long(self::IDLE);
+            $this->deadlines[] = new Long(0);
+        }
+    }
+
+    /** @return list<WorkerSlot> */
+    public function slots(): array
+    {
+        return $this->slots;
     }
 
     public static function createTable(): Table
@@ -38,23 +51,32 @@ final class WorkerRegistry
         return $table;
     }
 
+    public function slot(int $workerId): WorkerSlot
+    {
+        return $this->slots[$workerId];
+    }
+
+    public function reclaimReservations(int $nowNanos): void
+    {
+        foreach ($this->slots as $slot) {
+            $slot->reclaim($nowNanos);
+        }
+    }
+
     public function register(int $workerId, int $pid): void
     {
         if (!$this->table->set((string) $workerId, ['isAvailable' => 1, 'pId' => $pid])) {
             throw new \RuntimeException("Could not register worker {$workerId}");
         }
+        $this->slots[$workerId]->ready();
     }
 
     public function unregister(int $workerId): void
     {
+        $this->slots[$workerId]->offline();
         $this->table->del((string) $workerId);
         $this->running[$workerId]->set(self::IDLE);
         $this->deadlines[$workerId]->set(0);
-    }
-
-    public function setAvailable(int $workerId, bool $available): void
-    {
-        $this->table->set((string) $workerId, ['isAvailable' => (int) $available]);
     }
 
     public function start(int $workerId, Deadline $deadline): int
