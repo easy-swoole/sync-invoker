@@ -10,16 +10,16 @@ class Command
     protected array $arg = [];
     // Absolute deadline in seconds on the local monotonic clock.
     protected ?float $expireTime = null;
-    private ?int $taskId = null;
+    private bool $limitWorkerLife = false;
 
-    public function getTaskId(): ?int
+    public function shouldLimitWorkerLife(): bool
     {
-        return $this->taskId;
+        return $this->limitWorkerLife;
     }
 
-    public function setTaskId(int $taskId): void
+    public function setLimitWorkerLife(bool $limitWorkerLife): void
     {
-        $this->taskId = $taskId;
+        $this->limitWorkerLife = $limitWorkerLife;
     }
 
     public function getAction(): ?string

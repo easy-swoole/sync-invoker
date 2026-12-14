@@ -2,8 +2,6 @@
 
 namespace EasySwoole\SyncInvoker\Client;
 
-use EasySwoole\SyncInvoker\Process\TaskRegistry;
-use EasySwoole\SyncInvoker\Process\WorkerPool;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
@@ -13,23 +11,29 @@ use Swoole\Table;
 class Client
 {
     private bool $limitWorkerLife = false;
-    private WorkerPool $pool;
+    private string $socket;
 
-    /** @param array<int, string> $sockets */
+    /**
+     * SyncInvoker passes one shared socket path. Accept the 2.2.5 constructor
+     * arguments for callers that instantiate Client directly.
+     * @param string|array<int, string> $sockets
+     */
     public function __construct(
-        private array $sockets,
-        Table $workerTable,
-        private float $timeout,
-        private ?TaskRegistry $tasks = null
+        string|array $sockets,
+        ?Table $workerTable = null,
+        private float $timeout = 15.0
     ) {
-        $this->pool = new WorkerPool($workerTable, $tasks);
+        if (is_array($sockets)) {
+            if ($sockets === []) {
+                throw new \InvalidArgumentException('A Unix socket path is required');
+            }
+            $sockets = $sockets[array_rand($sockets)];
+        }
+        $this->socket = $sockets;
     }
 
     public function limitWorkerLife(): self
     {
-        if ($this->tasks === null) {
-            throw new \LogicException('limitWorkerLife requires a shared task registry');
-        }
         $client = clone $this;
         $client->limitWorkerLife = true;
         return $client;
@@ -38,18 +42,11 @@ class Client
     public function __call(string $name, array $arguments): Response
     {
         $deadline = Deadline::after($this->timeout);
-        $workerId = $this->pool->waitForWorker($this->sockets, $deadline);
-        if ($workerId === null) {
-            return $this->timeoutResponse();
-        }
-
         $command = new Command();
         $command->setArg($arguments);
         $command->setAction($name);
         $command->setExpireTime($deadline->expireTime);
-        if ($this->limitWorkerLife) {
-            $command->setTaskId($this->tasks->nextId());
-        }
+        $command->setLimitWorkerLife($this->limitWorkerLife);
         try {
             $packet = Protocol::encode($command);
         } catch (\Throwable) {
@@ -57,16 +54,16 @@ class Client
                 ? $this->timeoutResponse()
                 : new Response(ResponseStatus::TransportError, msg: 'Could not encode request');
         }
-        return $this->exchange($workerId, $packet, $deadline);
+        return $this->exchange($packet, $deadline);
     }
 
-    private function exchange(int $workerId, string $packet, Deadline $deadline): Response
+    private function exchange(string $packet, Deadline $deadline): Response
     {
         $remaining = $deadline->remaining();
         if ($remaining <= 0) {
             return $this->timeoutResponse();
         }
-        $client = new UnixClient($this->sockets[$workerId], $remaining);
+        $client = new UnixClient($this->socket, $remaining);
         try {
             if (!$client->isConnected()) {
                 return $this->socketFailure($client, $deadline, 'connect');

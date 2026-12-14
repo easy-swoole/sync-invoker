@@ -2,81 +2,64 @@
 
 namespace EasySwoole\SyncInvoker\Process;
 
-use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
+use EasySwoole\Component\Process\AbstractProcess;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\PacketReader;
+use EasySwoole\SyncInvoker\Transport\UnixListener;
 use Swoole\Coroutine\Socket;
 use Swoole\Process;
-use Swoole\Timer;
 
-class Worker extends AbstractUnixProcess
+class Worker extends AbstractProcess
 {
     private Config $config;
-    private WorkerPool $pool;
-    private ?TaskRegistry $tasks;
+    private WorkerRegistry $registry;
     private int $workerIndex;
     private int $executed = 0;
     private bool $retiring = false;
-    private bool $registered = false;
+    private bool $stopping = false;
 
     public function run(mixed $arg): void
     {
         $this->config = $arg['config'];
         $this->workerIndex = $arg['workerIndex'];
-        $this->tasks = $arg['tasks'] ?? null;
-        $this->pool = new WorkerPool($arg['workerTable'], $this->tasks);
-        // SIGKILL bypasses cleanup, so also clear the previous worker's slot on startup.
-        $this->pool->unregister($this->workerIndex);
+        $this->registry = $arg['registry'];
+        /** @var UnixListener $listener */
+        $listener = $arg['listener'];
+
+        // A killed worker never ran its cleanup. Reset its slot before publishing a new PID.
+        $this->registry->unregister($this->workerIndex);
         $onStart = $this->config->getOnWorkerStart();
         if ($onStart !== null) {
             $onStart($this);
         }
 
-        // The parent publishes socketServer only after bind() and listen() succeed.
-        $timer = Timer::tick(1, function (int $timerId): void {
-            if (isset($this->socketServer)) {
-                Timer::clear($timerId);
-                $this->registerOnce();
-            }
-        });
-        if ($timer === false) {
-            throw new \RuntimeException('Could not schedule worker registration');
-        }
+        $this->registry->register($this->workerIndex, getmypid());
         try {
-            parent::run($arg);
-        } finally {
-            if (Timer::exists($timer)) {
-                Timer::clear($timer);
+            while (!$this->stopping && !$this->retiring) {
+                $socket = $listener->accept();
+                if ($socket !== false) {
+                    $this->onAccept($socket);
+                }
             }
-            $this->pool->unregister($this->workerIndex);
+        } finally {
+            $this->registry->unregister($this->workerIndex);
+            if ($this->retiring && !$this->stopping) {
+                Process::kill(getmypid(), SIGTERM);
+            }
         }
     }
 
     protected function onShutDown(): void
     {
-        // Startup may fail before the parent initializes the listening socket.
-        if (isset($this->socketServer)) {
-            parent::onShutDown();
-        } else {
-            $this->isShutDown = true;
-        }
-    }
-
-    private function registerOnce(): void
-    {
-        if (!$this->registered && !$this->isShutDown) {
-            $this->pool->register($this->workerIndex, $this->getPid() ?: getmypid());
-            $this->registered = true;
-        }
+        $this->stopping = true;
     }
 
     public function onAccept(Socket $socket): void
     {
-        $this->registerOnce();
-        $this->pool->setAvailable($this->workerIndex, false);
+        $this->registry->setAvailable($this->workerIndex, false);
         try {
             $packet = PacketReader::read($socket);
             if ($packet === false) {
@@ -104,24 +87,17 @@ class Worker extends AbstractUnixProcess
             }
         } finally {
             $socket->close();
-            if ($this->retiring) {
-                $this->isShutDown = true;
-                $this->pool->unregister($this->workerIndex);
-                Process::kill(getmypid(), SIGTERM);
-            } else {
-                $this->pool->setAvailable($this->workerIndex, true);
+            if (!$this->retiring && !$this->stopping) {
+                $this->registry->setAvailable($this->workerIndex, true);
             }
         }
     }
 
     private function execute(Command $command, Deadline $deadline): ?string
     {
-        $taskId = $command->getTaskId();
-        if ($taskId !== null && (
-            $this->getConfig()->isAsyncCallback() || !$this->tasks?->start($this->workerIndex, $taskId, $deadline)
-        )) {
-            return Protocol::pack(Protocol::LIFE_LIMIT_UNAVAILABLE);
-        }
+        $taskId = $command->shouldLimitWorkerLife()
+            ? $this->registry->start($this->workerIndex, $deadline)
+            : null;
 
         try {
             // A timeout can race with publishing the ID.
@@ -143,7 +119,7 @@ class Worker extends AbstractUnixProcess
                 return Protocol::pack(Protocol::INVALID_RESPONSE);
             }
         } finally {
-            if ($taskId !== null && !$this->tasks->finish($this->workerIndex, $taskId)) {
+            if ($taskId !== null && !$this->registry->finish($this->workerIndex, $taskId)) {
                 // A pending signal must never affect a subsequent call.
                 $this->retiring = true;
             }

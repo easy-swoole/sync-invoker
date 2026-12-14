@@ -6,47 +6,69 @@ use EasySwoole\SyncInvoker\Support\Deadline;
 use Swoole\Atomic\Long;
 use Swoole\Table;
 
-/** One shared counter and one reusable slot per worker. No per-request history. */
-final class TaskRegistry
+/** Shared worker status and one reusable watchdog slot per worker. */
+final class WorkerRegistry
 {
+    public const CAPACITY = 256;
     private const IDLE = 0;
 
-    private Long $sequence;
+    /** @var array<int, Long> Worker-local sequences survive child restarts. */
+    private array $sequences = [];
     /** @var array<int, Long> Zero is idle, a positive ID is running, and its negative reserves termination. */
     private array $running = [];
     /** @var array<int, Long> Absolute monotonic time in nanoseconds. */
     private array $deadlines = [];
 
-    public function __construct(int $workerNum)
+    public function __construct(private Table $table, int $workerNum)
     {
-        $this->sequence = new Long();
         for ($i = 0; $i < $workerNum; ++$i) {
+            $this->sequences[$i] = new Long();
             $this->running[$i] = new Long(self::IDLE);
             $this->deadlines[$i] = new Long(0);
         }
     }
 
-    public function nextId(): int
+    public static function createTable(): Table
     {
-        return $this->sequence->add(1);
+        // Numeric keys can exhaust Swoole's default collision buffer before all 256 slots are registered.
+        $table = new Table(self::CAPACITY, 1.0);
+        $table->column('isAvailable', Table::TYPE_INT, 1);
+        $table->column('pId', Table::TYPE_INT, 8);
+        $table->create();
+        return $table;
     }
 
-    public function reset(int $workerId): void
+    public function register(int $workerId, int $pid): void
     {
+        if (!$this->table->set((string) $workerId, ['isAvailable' => 1, 'pId' => $pid])) {
+            throw new \RuntimeException("Could not register worker {$workerId}");
+        }
+    }
+
+    public function unregister(int $workerId): void
+    {
+        $this->table->del((string) $workerId);
         $this->running[$workerId]->set(self::IDLE);
         $this->deadlines[$workerId]->set(0);
     }
 
-    public function start(int $workerId, int $taskId, Deadline $deadline): bool
+    public function setAvailable(int $workerId, bool $available): void
+    {
+        $this->table->set((string) $workerId, ['isAvailable' => (int) $available]);
+    }
+
+    public function start(int $workerId, Deadline $deadline): int
     {
         $slot = $this->running[$workerId];
-        if ($taskId <= 0 || $slot->get() !== self::IDLE) {
-            return false;
+        if ($slot->get() !== self::IDLE) {
+            throw new \LogicException("Worker {$workerId} already has a running task");
         }
 
-        // Only the synchronous worker publishes tasks. Publish the ID last.
+        // Only this worker publishes tasks. Watchdog checks both worker index and sequence.
+        $taskId = $this->sequences[$workerId]->add(1);
         $this->deadlines[$workerId]->set($deadline->nanoseconds());
-        return $slot->cmpset(self::IDLE, $taskId);
+        $slot->set($taskId);
+        return $taskId;
     }
 
     public function finish(int $workerId, int $taskId): bool
@@ -93,7 +115,7 @@ final class TaskRegistry
         $this->running[$workerId]->cmpset(-$taskId, $taskId);
     }
 
-    public function claimTimeout(int $workerId, int $taskId, Table $workers): ?int
+    public function claimTimeout(int $workerId, int $taskId): ?int
     {
         $slot = $this->running[$workerId];
         if ($taskId <= 0 || $slot->get() !== $taskId) {
@@ -101,7 +123,7 @@ final class TaskRegistry
         }
 
         // Read the PID before claiming. A replacement resets the slot before publishing its PID.
-        $pid = (int) $workers->get((string) $workerId, 'pId');
+        $pid = (int) $this->table->get((string) $workerId, 'pId');
         if ($pid <= 1 || $pid === getmypid() || !$slot->cmpset($taskId, -$taskId)) {
             return null;
         }

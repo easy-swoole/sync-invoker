@@ -6,13 +6,12 @@ use EasySwoole\Component\Process\AbstractProcess;
 use EasySwoole\Component\Process\Config as ProcessConfig;
 use EasySwoole\SyncInvoker\Config;
 use Swoole\Process;
-use Swoole\Table;
 
 final class Watchdog extends AbstractProcess
 {
     private int $interval;
 
-    public function __construct(Config $config, private Table $workers, private TaskRegistry $tasks)
+    public function __construct(Config $config, private WorkerRegistry $registry)
     {
         $this->interval = $config->getWatchdogInterval();
         $group = $config->getServerName() . '.SyncInvoker';
@@ -25,7 +24,7 @@ final class Watchdog extends AbstractProcess
 
     protected function run(mixed $arg): void
     {
-        $this->tasks->retryInterruptedClaims();
+        $this->registry->retryInterruptedClaims();
         if (!$this->addTick($this->interval, $this->scan(...))) {
             throw new \RuntimeException('Could not start the worker watchdog');
         }
@@ -33,8 +32,8 @@ final class Watchdog extends AbstractProcess
 
     private function scan(): void
     {
-        foreach ($this->tasks->expired(hrtime(true)) as $workerId => $taskId) {
-            $pid = $this->tasks->claimTimeout($workerId, $taskId, $this->workers);
+        foreach ($this->registry->expired(hrtime(true)) as $workerId => $taskId) {
+            $pid = $this->registry->claimTimeout($workerId, $taskId);
             if ($pid === null) {
                 continue;
             }
@@ -44,7 +43,7 @@ final class Watchdog extends AbstractProcess
                 $sent = Process::kill($pid, SIGKILL);
             } finally {
                 if (!$sent) {
-                    $this->tasks->cancelTermination($workerId, $taskId);
+                    $this->registry->cancelTermination($workerId, $taskId);
                 }
             }
         }

@@ -47,19 +47,25 @@ final class SyncInvokerTest extends TestCase
         ], $invoker->workerInfo());
     }
 
-    public function testServerNameSeparatesWorkerSocketPaths(): void
+    public function testEachInvokerOwnsOneSharedListenerEvenWithTheSameName(): void
     {
-        $first = new Config(['serverName' => 'ServerA1', 'workerNum' => 1, 'tempDir' => '/tmp']);
-        $second = new Config(['workerNum' => 1, 'tempDir' => '/tmp']);
-        $second->setServerName('ServerB2');
+        $config = new Config(['serverName' => 'ServerA1', 'workerNum' => 2, 'tempDir' => '/tmp']);
+        [$first, $second] = (new SyncInvoker($config))->__generateWorkerProcess();
+        [$other] = (new SyncInvoker($config))->__generateWorkerProcess();
+        $listener = $first->getArg()['listener'];
+        self::assertSame($listener, $second->getArg()['listener']);
+        self::assertStringStartsWith('/tmp/SyncInvoker.ServerA1.', $listener->path);
+        self::assertNotSame($listener->path, $other->getArg()['listener']->path);
+        self::assertFileExists($listener->path);
+        self::assertFileExists($other->getArg()['listener']->path);
+    }
 
-        foreach ([$first, $second] as $config) {
-            $worker = (new SyncInvoker($config))->__generateWorkerProcess()[0];
-            self::assertSame(
-                '/tmp/SyncInvoker.' . $config->getServerName() . '.0.sock',
-                $worker->getConfig()->getSocketFile()
-            );
-        }
+    public function testBindFailureIsReportedBeforeFork(): void
+    {
+        $config = new Config(['tempDir' => '/tmp/si-missing-' . bin2hex(random_bytes(5))]);
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Could not listen');
+        (new SyncInvoker($config))->__generateWorkerProcess();
     }
 
     public function testServerNameRejectsNonAlphanumericValues(): void
@@ -126,14 +132,5 @@ final class SyncInvokerTest extends TestCase
         }
         $this->expectException(\InvalidArgumentException::class);
         new Config(['watchdogInterval' => -1]);
-    }
-
-    public function testGeneratedWorkersDisableAsyncAccept(): void
-    {
-        $invoker = new SyncInvoker();
-
-        foreach($invoker->__generateWorkerProcess() as $worker){
-            self::assertFalse($worker->getConfig()->isAsyncCallback());
-        }
     }
 }

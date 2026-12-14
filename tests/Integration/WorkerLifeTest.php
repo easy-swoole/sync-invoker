@@ -6,8 +6,10 @@ use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
-use EasySwoole\SyncInvoker\Process\TaskRegistry;
+use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Process\Watchdog;
+use EasySwoole\SyncInvoker\Protocol\Command;
+use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\SyncInvoker;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
@@ -26,10 +28,11 @@ final class WorkerLifeTest extends TestCase
     private string $directory;
     private string $path;
     private Table $table;
-    private TaskRegistry $tasks;
+    private WorkerRegistry $registry;
     private BlockingDriver $driver;
     private int $workerPid;
     private Watchdog $watchdog;
+    private SyncInvoker $invoker;
     /** @var array<int, true> */
     private array $children = [];
 
@@ -37,14 +40,24 @@ final class WorkerLifeTest extends TestCase
     {
         $this->directory = sys_get_temp_dir() . '/si-' . bin2hex(random_bytes(5));
         self::assertTrue(mkdir($this->directory, 0700));
-        $config = new Config(['tempDir' => $this->directory, 'serverName' => 'Life', 'workerNum' => 1]);
+    }
+
+    private function startServer(int $workerNum = 1, int $maxExecuteNum = 0): void
+    {
+        $config = new Config([
+            'tempDir' => $this->directory,
+            'serverName' => 'Life',
+            'workerNum' => $workerNum,
+            'maxExecuteNum' => $maxExecuteNum,
+        ]);
         $this->driver = new BlockingDriver();
         $config->setDriver($this->driver);
-        [$worker] = (new SyncInvoker($config))->__generateWorkerProcess();
-        $this->path = $worker->getConfig()->getSocketFile();
+        $this->invoker = new SyncInvoker($config);
+        [$worker] = $this->invoker->__generateWorkerProcess();
+        $this->path = $worker->getArg()['listener']->path;
         $this->table = $worker->getArg()['workerTable'];
-        $this->tasks = $worker->getArg()['tasks'];
-        $this->watchdog = new Watchdog($config, $this->table, $this->tasks);
+        $this->registry = $worker->getArg()['registry'];
+        $this->watchdog = new Watchdog($config, $this->registry);
 
         $this->workerPid = $this->startChild($worker->getProcess());
         $deadline = hrtime(true) + 2_000_000_000;
@@ -63,7 +76,7 @@ final class WorkerLifeTest extends TestCase
         while ($this->children && ($exit = Process::wait()) !== false) {
             unset($this->children[$exit['pid']]);
         }
-        if (file_exists($this->path)) {
+        if (isset($this->path) && file_exists($this->path)) {
             unlink($this->path);
         }
         rmdir($this->directory);
@@ -77,7 +90,7 @@ final class WorkerLifeTest extends TestCase
         return $pid;
     }
 
-    private function assertKilled(int $pid): void
+    private function assertExit(int $pid, int $signal = SIGKILL): void
     {
         $deadline = hrtime(true) + 2_000_000_000;
         do {
@@ -85,7 +98,8 @@ final class WorkerLifeTest extends TestCase
             if ($exit !== false) {
                 unset($this->children[$exit['pid']]);
                 self::assertSame($pid, $exit['pid']);
-                self::assertSame(SIGKILL, $exit['signal']);
+                self::assertSame($signal, $exit['signal']);
+                self::assertSame(0, $exit['code']);
                 return;
             }
             usleep(1000);
@@ -95,31 +109,116 @@ final class WorkerLifeTest extends TestCase
 
     private function client(float $timeout): Client
     {
-        return new Client([$this->path], $this->table, $timeout, $this->tasks);
+        return new Client($this->path, timeout: $timeout);
+    }
+
+    /** @return resource A fully sent request whose response has not yet been read. */
+    private function enqueue(string $action, float $timeout = 3.0, bool $limited = false)
+    {
+        $command = new Command();
+        $command->setAction($action);
+        $command->setExpireTime(hrtime(true) / 1e9 + $timeout);
+        $command->setLimitWorkerLife($limited);
+        $stream = stream_socket_client('unix://' . $this->path, $errno, $error, 1);
+        self::assertIsResource($stream);
+        stream_set_timeout($stream, 3);
+        $packet = Protocol::encode($command);
+        self::assertSame(strlen($packet), fwrite($stream, $packet));
+        return $stream;
+    }
+
+    private function responsePid($stream): int
+    {
+        $reply = Protocol::decodeResponse(stream_get_contents($stream));
+        fclose($stream);
+        self::assertSame(ResponseStatus::Ok, $reply->status, $reply->msg);
+        return $reply->result;
+    }
+
+    private function waitForBlockedWorker(): void
+    {
+        $deadline = hrtime(true) + 1_000_000_000;
+        while (!$this->driver->started->get() && hrtime(true) < $deadline) {
+            usleep(1000);
+        }
+        self::assertSame(1, $this->driver->started->get());
+    }
+
+    public function testSecondWorkerCanTakeAConnectionAlreadyQueuedWhileFirstIsBusy(): void
+    {
+        $this->startServer(workerNum: 2);
+        $first = $this->enqueue('hold');
+        $this->waitForBlockedWorker();
+        $queued = $this->enqueue('pid');
+        $second = $this->invoker->__generateWorkerProcess()[1];
+        $pid = $this->startChild($second->getProcess());
+        self::assertSame($pid, $this->responsePid($queued));
+        self::assertSame(0, $this->table->get('0', 'isAvailable'));
+        $this->driver->release->set(1);
+        self::assertSame($this->workerPid, $this->responsePid($first));
+    }
+
+    public static function exitScenarios(): array
+    {
+        return [
+            'abrupt exit' => ['crash'],
+            'watchdog' => ['watchdog'],
+            'maxExecuteNum' => ['recycle'],
+        ];
+    }
+
+    #[DataProvider('exitScenarios')]
+    public function testPendingConnectionSurvivesWorkerExit(string $scenario): void
+    {
+        $this->startServer(maxExecuteNum: $scenario === 'recycle' ? 1 : 0);
+        $limited = $scenario === 'watchdog';
+        if ($limited) {
+            $this->startChild($this->watchdog->getProcess());
+        }
+        $first = $this->enqueue('hold', $limited ? 0.4 : 3.0, $limited);
+        $this->waitForBlockedWorker();
+        $queued = $this->enqueue('pid');
+        if ($scenario === 'recycle') {
+            $this->driver->release->set(1);
+            self::assertSame($this->workerPid, $this->responsePid($first));
+            $this->assertExit($this->workerPid, 0);
+        } else {
+            if ($scenario === 'crash') {
+                self::assertTrue(Process::kill($this->workerPid, SIGKILL));
+            }
+            $this->assertExit($this->workerPid);
+            fclose($first);
+        }
+
+        $replacement = $this->invoker->__generateWorkerProcess()[0];
+        $newPid = $this->startChild($replacement->getProcess());
+        self::assertNotSame($this->workerPid, $newPid);
+        self::assertSame($newPid, $this->responsePid($queued));
+        if ($scenario === 'recycle') {
+            $this->assertExit($newPid, 0);
+        }
     }
 
     public function testWatchdogKillsExpiredTaskEvenIfCallerDied(): void
     {
+        $this->startServer();
         $this->startChild($this->watchdog->getProcess());
         $client = $this->client(0.5)->limitWorkerLife();
         $caller = new Process(static function () use ($client): void {
             $client->hold();
         }, false, 0, true);
         $pid = $this->startChild($caller);
-        $deadline = hrtime(true) + 1_000_000_000;
-        while (!$this->driver->started->get() && hrtime(true) < $deadline) {
-            usleep(1000);
-        }
-        self::assertSame(1, $this->driver->started->get());
+        $this->waitForBlockedWorker();
         self::assertTrue(Process::kill($pid, SIGKILL));
-        $this->assertKilled($pid);
-        self::assertFalse($this->tasks->isTerminating(0));
-        $this->assertKilled($this->workerPid);
-        self::assertTrue($this->tasks->isTerminating(0));
+        $this->assertExit($pid);
+        self::assertFalse($this->registry->isTerminating(0));
+        $this->assertExit($this->workerPid);
+        self::assertTrue($this->registry->isTerminating(0));
     }
 
     public function testClientOnlyDisconnectsAndReplacementWatchdogRetriesInterruptedClaim(): void
     {
+        $this->startServer();
         // Simulate a gap between watchdog processes while the synchronous worker is blocked.
         $client = $this->client(0.2)->limitWorkerLife();
         $reply = null;
@@ -128,14 +227,14 @@ final class WorkerLifeTest extends TestCase
         });
         self::assertSame(ResponseStatus::Timeout, $reply->status);
         self::assertSame(1, $this->driver->started->get());
-        $expired = iterator_to_array($this->tasks->expired(hrtime(true)));
+        $expired = iterator_to_array($this->registry->expired(hrtime(true)));
         self::assertArrayHasKey(0, $expired);
-        self::assertSame($this->workerPid, $this->tasks->claimTimeout(0, $expired[0], $this->table));
-        self::assertTrue($this->tasks->isTerminating(0));
+        self::assertSame($this->workerPid, $this->registry->claimTimeout(0, $expired[0]));
+        self::assertTrue($this->registry->isTerminating(0));
 
         // The old watchdog claimed the task but did not send its signal.
         $this->startChild($this->watchdog->getProcess());
-        $this->assertKilled($this->workerPid);
+        $this->assertExit($this->workerPid);
     }
 
     public static function blockingStages(): array
@@ -149,6 +248,7 @@ final class WorkerLifeTest extends TestCase
     #[DataProvider('blockingStages')]
     public function testOnlyTimeoutOfRunningCallKillsTheChildProcess(string $action): void
     {
+        $this->startServer();
         $this->startChild($this->watchdog->getProcess());
         $failure = null;
         Coroutine\run(function () use ($action, &$failure): void {
@@ -177,7 +277,7 @@ final class WorkerLifeTest extends TestCase
         if ($failure !== null) {
             throw $failure;
         }
-        $this->assertKilled($this->workerPid);
+        $this->assertExit($this->workerPid);
     }
 }
 
@@ -191,6 +291,11 @@ final class BlockingDriver extends AbstractDriver
         parent::__construct();
         $this->started = new Long();
         $this->release = new Long();
+    }
+
+    public function pid(): void
+    {
+        $this->response(getmypid());
     }
 
     public function slowResponse(): void

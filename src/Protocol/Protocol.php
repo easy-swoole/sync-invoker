@@ -9,7 +9,6 @@ class Protocol
 {
     public const HEADER_SIZE = 4;
     // Single-byte control replies cannot collide with serialized PHP values.
-    public const LIFE_LIMIT_UNAVAILABLE = 'L';
     public const INVALID_REQUEST = 'D';
     public const INVALID_RESPONSE = 'E';
 
@@ -51,7 +50,6 @@ class Protocol
     {
         $payload = self::unpack($packet);
         $error = match ($payload) {
-            self::LIFE_LIMIT_UNAVAILABLE => 'limitWorkerLife requires a synchronous worker with asyncAccept=false',
             self::INVALID_REQUEST => 'Worker could not decode request',
             self::INVALID_RESPONSE => 'Worker could not encode response',
             default => null,
