@@ -5,16 +5,25 @@ namespace EasySwoole\SyncInvoker\Transport;
 use EasySwoole\SyncInvoker\Client\Response;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
+use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
 
 final class UnixClient
 {
     public static function exchange(string $path, string $packet, Deadline $delivery, Deadline $call): Response
     {
+        // The reservation ID has millisecond precision. Never extend the caller's budget.
+        if ($call->expireTime <= $delivery->expireTime) {
+            $delivery = $call;
+        }
         $socket = new Socket(AF_UNIX, SOCK_STREAM, 0);
         try {
             $remaining = $delivery->remaining();
-            if ($remaining <= 0 || !$socket->connect($path, 0, $remaining)) {
+            $connected = $remaining > 0 && $socket->connect($path, 0, $remaining);
+            if (Coroutine::getCid() >= 0 && Coroutine::isCanceled()) {
+                return Response::canceled();
+            }
+            if (!$connected) {
                 return self::failure($socket, $call, 'connect', $delivery);
             }
 
@@ -42,7 +51,7 @@ final class UnixClient
     {
         $error = $socket->errCode;
         $timedOut = defined('SOCKET_ETIMEDOUT') && $error === SOCKET_ETIMEDOUT;
-        if ($call->isExpired() || ($delivery === null && $timedOut)) {
+        if ($call->isExpired() || ($timedOut && ($delivery === null || $delivery === $call))) {
             return Response::timeout();
         }
         if ($delivery !== null && ($delivery->isExpired() || $timedOut)) {

@@ -69,12 +69,14 @@ final class WorkerSlot
             return null;
         }
 
-        $now = intdiv(hrtime(true), 1_000_000);
-        $expires = min($now + self::RESERVATION_MS, intdiv($deadline->nanoseconds(), 1_000_000));
+        $now = hrtime(true);
+        $expires = min($now + self::RESERVATION_MS * 1_000_000, $deadline->nanoseconds());
         if ($expires <= $now) {
             return null;
         }
-        $token = ($expires << self::SEQUENCE_BITS) | ($this->reservationSequence->add(1) & self::SEQUENCE_MASK);
+        // Round only the packed timestamp. The client still enforces the exact call deadline.
+        $expiresMs = intdiv($expires + 999_999, 1_000_000);
+        $token = ($expiresMs << self::SEQUENCE_BITS) | ($this->reservationSequence->add(1) & self::SEQUENCE_MASK);
         return $this->state->cmpset(self::IDLE, $token) ? $token : null;
     }
 
@@ -146,24 +148,23 @@ final class WorkerSlot
         return true;
     }
 
-    public function expiredTask(int $nowNanos): ?int
+    /** @return array{pid: int, taskId: int}|null */
+    public function claimExpiredTask(int $nowNanos): ?array
     {
         $id = $this->runningTaskId->get();
         if ($id <= 0) {
             return null;
         }
         $deadline = $this->executionDeadline->get();
-        return $deadline > 0 && $deadline <= $nowNanos ? $id : null;
-    }
-
-    public function claimTimeout(int $id): ?int
-    {
-        // Read PID first. A replacement resets the task before publishing its PID.
-        $pid = $this->pid();
-        if ($id <= 0 || $pid <= 1 || $pid === getmypid() || !$this->runningTaskId->cmpset($id, -$id)) {
+        if ($deadline <= 0 || $deadline > $nowNanos) {
             return null;
         }
-        return $pid;
+        // Read PID before CAS. A replacement resets the task before publishing its PID.
+        $pid = $this->pid();
+        if ($pid <= 1 || $pid === getmypid() || !$this->runningTaskId->cmpset($id, -$id)) {
+            return null;
+        }
+        return ['pid' => $pid, 'taskId' => $id];
     }
 
     public function isTerminating(): bool

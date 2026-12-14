@@ -299,9 +299,9 @@ final class WorkerLifeTest extends TestCase
         self::assertSame(ResponseStatus::Timeout, $reply->status);
         self::assertSame(1, $this->driver->started->get());
         $slot = $this->registry->slot(0);
-        $expired = $slot->expiredTask(hrtime(true));
-        self::assertNotNull($expired);
-        self::assertSame($this->workerPid, $slot->claimTimeout($expired));
+        $claim = $slot->claimExpiredTask(hrtime(true));
+        self::assertNotNull($claim);
+        self::assertSame($this->workerPid, $claim['pid']);
         self::assertTrue($this->registry->slot(0)->isTerminating());
 
         // The old watchdog claimed the task but did not send its signal.
@@ -314,6 +314,7 @@ final class WorkerLifeTest extends TestCase
         return [
             'during Driver execution' => ['hold'],
             'during response serialization' => ['slowResponse'],
+            'during result destruction' => ['slowCleanup'],
         ];
     }
 
@@ -375,6 +376,11 @@ final class BlockingDriver extends AbstractDriver
         $this->response(new BlockingResult($this->started));
     }
 
+    public function slowCleanup(): void
+    {
+        $this->response(new SlowCleanupResult($this->started));
+    }
+
     public function hold(): void
     {
         $this->started->add(1);
@@ -397,5 +403,25 @@ final class BlockingResult
         $this->started->add(1);
         sleep(4);
         return [];
+    }
+}
+
+final class SlowCleanupResult
+{
+    public function __construct(private Long $started)
+    {
+    }
+
+    public function __serialize(): array
+    {
+        return [];
+    }
+
+    public function __destruct()
+    {
+        if (isset($this->started)) {
+            $this->started->add(1);
+            sleep(4);
+        }
     }
 }

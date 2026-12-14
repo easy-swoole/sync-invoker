@@ -21,6 +21,11 @@ final class Response
         return new self(ResponseStatus::Timeout, msg: 'Call deadline exceeded');
     }
 
+    public static function canceled(): self
+    {
+        return self::transportError('Call canceled before delivery');
+    }
+
     public static function transportError(string $message): self
     {
         return new self(ResponseStatus::TransportError, msg: $message);

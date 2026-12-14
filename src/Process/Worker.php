@@ -102,7 +102,7 @@ class Worker extends AbstractUnixProcess
             ['length' => $length, 'token' => $token] = Protocol::requestHeader($header);
             $accepted = $this->slot->accept($token);
             if ($accepted) {
-                $this->handleRequest($socket, $length, $token, $delivery);
+                $this->handleRequest($socket, $length, $delivery);
             }
         } catch (\Throwable $failure) {
             // AbstractProcess rethrows unhandled errors. Never advertise a dying worker.
@@ -119,14 +119,14 @@ class Worker extends AbstractUnixProcess
         }
     }
 
-    private function handleRequest(Socket $socket, int $length, int $token, Deadline $delivery): void
+    private function handleRequest(Socket $socket, int $length, Deadline $delivery): void
     {
         $body = PacketReader::readBytes($socket, $length, $delivery);
         if ($body === false || $delivery->isExpired()) {
             return;
         }
 
-        $command = Protocol::decodeCommand($body, $token);
+        $command = Protocol::decodeCommand($body);
         unset($body);
         $expires = $command?->getExpireTime();
         if ($command === null || $expires === null || !is_finite($expires)) {
@@ -156,18 +156,23 @@ class Worker extends AbstractUnixProcess
             if ($deadline->isExpired()) {
                 return null;
             }
-            $driver = $this->config->getDriver();
-            $limit = $this->config->getMaxExecuteNum();
-            if ($limit > 0 && ++$this->executed >= $limit) {
-                $this->retiring = true;
-            }
-            $result = $driver->__hook($command);
-            return $deadline->isExpired() ? null : Protocol::encodeResponse($result);
+            return $this->invokeDriver($command, $deadline);
         } finally {
             if ($taskId !== null && !$this->slot->finishTask($taskId)) {
                 // A pending signal must never affect a subsequent call.
                 $this->retiring = true;
             }
         }
+    }
+
+    // Release the local result (including its destructor) before execute() clears the watchdog.
+    private function invokeDriver(Command $command, Deadline $deadline): ?string
+    {
+        $limit = $this->config->getMaxExecuteNum();
+        if ($limit > 0 && ++$this->executed >= $limit) {
+            $this->retiring = true;
+        }
+        $result = $this->config->getDriver()->__hook($command);
+        return $deadline->isExpired() ? null : Protocol::encodeResponse($result);
     }
 }

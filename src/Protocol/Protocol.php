@@ -12,10 +12,14 @@ final class Protocol
     public const INVALID_REQUEST = 'D';
     public const INVALID_RESPONSE = 'E';
 
-    public static function encodeRequest(Command $command, int $token): string
+    public static function encodeRequest(Command $command, int $token): ?string
     {
-        $body = serialize($command);
-        return pack('NJ', self::length($body), $token) . $body;
+        try {
+            $body = serialize($command);
+            return pack('NJ', self::length($body), $token) . $body;
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     /** @return array{length: int, token: int} */
@@ -33,18 +37,14 @@ final class Protocol
         return $length;
     }
 
-    public static function decodeCommand(string $body, int $token): ?Command
+    public static function decodeCommand(string $body): ?Command
     {
         try {
             $command = @unserialize($body);
         } catch (\Throwable) {
             return null;
         }
-        if (!$command instanceof Command) {
-            return null;
-        }
-        $command->setReservationId($token);
-        return $command;
+        return $command instanceof Command ? $command : null;
     }
 
     public static function pack(string $body): string

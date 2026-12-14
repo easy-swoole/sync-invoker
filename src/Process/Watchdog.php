@@ -37,21 +37,17 @@ final class Watchdog extends AbstractProcess
         $now = hrtime(true);
         foreach ($this->registry->slots() as $slot) {
             $slot->reclaim($now);
-            $taskId = $slot->expiredTask($now);
-            if ($taskId === null) {
-                continue;
-            }
-            $pid = $slot->claimTimeout($taskId);
-            if ($pid === null) {
+            $claim = $slot->claimExpiredTask($now);
+            if ($claim === null) {
                 continue;
             }
 
             $sent = false;
             try {
-                $sent = Process::kill($pid, SIGKILL);
+                $sent = Process::kill($claim['pid'], SIGKILL);
             } finally {
                 if (!$sent) {
-                    $slot->cancelTermination($taskId);
+                    $slot->cancelTermination($claim['taskId']);
                 }
             }
         }

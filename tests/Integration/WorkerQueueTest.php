@@ -42,6 +42,73 @@ final class WorkerQueueTest extends TestCase
         });
     }
 
+    public function testCanceledWaiterNeverDispatchesWhenWorkerBecomesIdle(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
+            $slot = $registry->slot(0);
+            $token = $slot->reserve(Deadline::after(2.0));
+            $client = new Client($registry, 1.0);
+            $replies = new Channel(1);
+            $cid = Coroutine::create(static fn () => $replies->push($client->record('canceled')));
+            self::assertTrue(Coroutine::cancel($cid));
+            self::assertTrue($slot->cancel($token));
+            $reply = $replies->pop(1);
+            self::assertSame(ResponseStatus::TransportError, $reply->status);
+            self::assertStringContainsString('canceled', $reply->msg);
+            self::assertSame('next', $client->record('next')->result);
+            self::assertSame(['next'], $driver->events);
+        });
+    }
+
+    public function testCanceledSerializerReleasesReservationWithoutSending(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
+            $client = new Client($registry, 1.0);
+            $replies = new Channel(1);
+            $cid = Coroutine::create(static fn () => $replies->push(
+                $client->record('canceled', new SlowRequestArgument())
+            ));
+            self::assertFalse($registry->slot(0)->isIdle());
+            self::assertTrue(Coroutine::cancel($cid));
+            $reply = $replies->pop(1);
+            self::assertSame(ResponseStatus::TransportError, $reply->status);
+            self::assertStringContainsString('canceled', $reply->msg);
+            self::assertTrue($registry->slot(0)->isIdle());
+            self::assertSame([], $driver->events);
+        });
+    }
+
+    public function testCancelAfterDeliveryLeavesTheRunningWorkerAlone(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
+            $client = new Client($registry, 2.0);
+            $replies = new Channel(1);
+            $cid = Coroutine::create(static fn () => $replies->push($client->hold()));
+            self::assertTrue($driver->started->pop(1));
+            self::assertTrue(Coroutine::cancel($cid));
+            self::assertSame(ResponseStatus::TransportError, $replies->pop(1)->status);
+            self::assertFalse($registry->slot(0)->isIdle());
+            $driver->release->push(true);
+            self::assertSame('next', $client->record('next')->result);
+            self::assertSame(['hold started', 'hold finished', 'next'], $driver->events);
+        });
+    }
+
+    public function testShortBudgetRetriesBeforeTheNormalPollingInterval(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
+            $slot = $registry->slot(0);
+            $token = $slot->reserve(Deadline::after(1));
+            Coroutine::create(static function () use ($slot, $token): void {
+                Coroutine::sleep(0.005);
+                $slot->cancel($token);
+            });
+            $reply = (new Client($registry, 0.045))->record('short');
+            self::assertSame(ResponseStatus::Ok, $reply->status, $reply->msg);
+            self::assertSame(['short'], $driver->events);
+        });
+    }
+
     public function testBusyWorkerWithSubMillisecondBudgetDoesNotStartATimer(): void
     {
         $registry = new WorkerRegistry(['offline.sock']);

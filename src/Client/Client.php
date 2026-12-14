@@ -30,16 +30,19 @@ class Client
     {
         $deadline = Deadline::after($this->timeout);
         $allocation = $this->acquire($deadline);
-        if ($allocation === null) {
-            return Response::timeout();
+        if ($allocation instanceof Response) {
+            return $allocation;
         }
 
         [$slot, $token] = $allocation;
         try {
             $command = new Command($name, $arguments, $deadline->expireTime, $this->limitWorkerLife);
-            try {
-                $packet = Protocol::encodeRequest($command, $token);
-            } catch (\Throwable) {
+            $packet = Protocol::encodeRequest($command, $token);
+            // A custom serializer may yield to another coroutine.
+            if (Coroutine::getCid() >= 0 && Coroutine::isCanceled()) {
+                return Response::canceled();
+            }
+            if ($packet === null) {
                 return $deadline->isExpired() ? Response::timeout() : Response::transportError('Could not encode request');
             }
             return UnixClient::exchange($slot->socketPath, $packet, WorkerSlot::deliveryDeadline($token), $deadline);
@@ -49,25 +52,31 @@ class Client
         }
     }
 
-    /** @return array{WorkerSlot, int}|null */
-    private function acquire(Deadline $deadline): ?array
+    /** @return array{WorkerSlot, int}|Response */
+    private function acquire(Deadline $deadline): array|Response
     {
+        $inCoroutine = Coroutine::getCid() >= 0;
+        if ($inCoroutine && Coroutine::isCanceled()) {
+            return Response::canceled();
+        }
         while (!$deadline->isExpired()) {
             $allocation = $this->registry->tryAcquire($deadline);
             if ($allocation !== null) {
                 return $allocation;
             }
-            $wait = min(self::ACQUIRE_INTERVAL, $deadline->remaining());
-            // Swoole timers have a 1 ms minimum. Never round past the call deadline.
-            if ($wait < 0.001) {
+
+            $remaining = $deadline->remaining();
+            if ($remaining < 0.001) {
                 break;
             }
-            if (Coroutine::getCid() >= 0) {
-                Coroutine::sleep($wait);
-            } else {
+            // Leave time for another attempt without scheduling sub-millisecond timers.
+            $wait = min(self::ACQUIRE_INTERVAL, max(0.001, $remaining / 2));
+            if (!$inCoroutine) {
                 usleep((int) ceil($wait * 1e6));
+            } elseif (Coroutine::sleep($wait) === false || Coroutine::isCanceled()) {
+                return Response::canceled();
             }
         }
-        return null;
+        return Response::timeout();
     }
 }

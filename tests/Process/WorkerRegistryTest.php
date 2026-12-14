@@ -58,14 +58,16 @@ final class WorkerRegistryTest extends TestCase
         $second = $b->startTask(new Deadline(3.0));
         self::assertSame(1, $first);
         self::assertSame(1, $second);
-        self::assertNull($a->expiredTask(1_999_999_999));
-        self::assertSame($first, $a->expiredTask(2_000_000_000));
-        self::assertNull($b->expiredTask(2_000_000_000));
-        self::assertSame($second, $b->expiredTask(3_000_000_000));
+        self::assertNull($a->claimExpiredTask(1_999_999_999));
+        self::assertSame(['pid' => $a->pid(), 'taskId' => $first], $a->claimExpiredTask(2_000_000_000));
+        self::assertNull($a->claimExpiredTask(PHP_INT_MAX));
+        $a->cancelTermination($first);
+        self::assertNull($b->claimExpiredTask(2_000_000_000));
+        self::assertSame(['pid' => $b->pid(), 'taskId' => $second], $b->claimExpiredTask(3_000_000_000));
         self::assertTrue($a->finishTask($first));
         $b->unregister();
-        self::assertNull($a->expiredTask(PHP_INT_MAX));
-        self::assertNull($b->expiredTask(PHP_INT_MAX));
+        self::assertNull($a->claimExpiredTask(PHP_INT_MAX));
+        self::assertNull($b->claimExpiredTask(PHP_INT_MAX));
     }
 
     public function testCannotOverwriteAnActiveTask(): void
@@ -82,8 +84,8 @@ final class WorkerRegistryTest extends TestCase
         $first = $slot->startTask(new Deadline(1.0));
         self::assertTrue($slot->finishTask($first));
         $second = $slot->startTask(new Deadline(2.0));
-        self::assertNull($slot->claimTimeout($first));
-        self::assertSame(getmypid() + 1, $slot->claimTimeout($second));
+        self::assertNull($slot->claimExpiredTask(1_000_000_000));
+        self::assertSame(['pid' => getmypid() + 1, 'taskId' => $second], $slot->claimExpiredTask(2_000_000_000));
         self::assertFalse($slot->finishTask($second));
         self::assertTrue($slot->isTerminating());
 
@@ -92,8 +94,9 @@ final class WorkerRegistryTest extends TestCase
         $slot->register(getmypid() + 3);
         $third = $slot->startTask(new Deadline(3.0));
         self::assertGreaterThan($second, $third);
-        self::assertNull($slot->claimTimeout($second));
-        self::assertNull($slot->claimTimeout($first));
+        self::assertNull($slot->claimExpiredTask(2_000_000_000));
+        self::assertFalse($slot->finishTask($second));
+        self::assertFalse($slot->finishTask($first));
         self::assertTrue($slot->finishTask($third));
     }
 
@@ -101,12 +104,12 @@ final class WorkerRegistryTest extends TestCase
     {
         $slot = $this->registry->slot(0);
         $first = $slot->startTask(new Deadline(1.0));
-        self::assertNotNull($slot->claimTimeout($first));
+        self::assertSame($first, $slot->claimExpiredTask(PHP_INT_MAX)['taskId']);
         $slot->cancelTermination($first);
         self::assertTrue($slot->finishTask($first));
 
         $second = $slot->startTask(new Deadline(2.0));
-        self::assertNotNull($slot->claimTimeout($second));
+        self::assertSame($second, $slot->claimExpiredTask(PHP_INT_MAX)['taskId']);
         $slot->cancelTermination($first);
         self::assertTrue($slot->isTerminating());
     }

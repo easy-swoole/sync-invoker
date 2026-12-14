@@ -33,15 +33,21 @@ final class WorkerSlotTest extends TestCase
         $now = hrtime(true);
         $token = $slot->reserve(Deadline::after(10.0));
         $expires = WorkerSlot::expiresAt($token);
-        self::assertGreaterThanOrEqual($now + 499_000_000, $expires);
-        self::assertLessThanOrEqual(hrtime(true) + 500_000_000, $expires);
+        self::assertGreaterThanOrEqual($now + 500_000_000, $expires);
+        self::assertLessThanOrEqual(hrtime(true) + 501_000_000, $expires);
         $slot->reclaim($expires - 1);
         self::assertFalse($slot->isIdle());
         $slot->reclaim($expires);
         self::assertTrue($slot->isIdle());
-        $short = Deadline::after(0.1);
+        // Fix the deadline between millisecond ticks to detect premature expiry.
+        $tick = intdiv(hrtime(true), 1_000_000) + 100;
+        $short = new Deadline(($tick + 0.25) / 1000);
         $token = $slot->reserve($short);
-        self::assertLessThanOrEqual($short->nanoseconds(), WorkerSlot::expiresAt($token));
+        self::assertSame(($tick + 1) * 1_000_000, WorkerSlot::expiresAt($token));
+        $slot->reclaim($short->nanoseconds() - 1);
+        self::assertFalse($slot->isIdle());
+        self::assertTrue($slot->cancel($token));
+        self::assertNull($slot->reserve(Deadline::after(-0.1)));
     }
 
     public function testSameDeadlineCannotReviveOldTokenAfterCancellationOrRestart(): void
