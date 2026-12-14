@@ -1,307 +1,356 @@
 # Sync Invoker
 
-在 Swoole 协程服务中，通过独立进程执行同步阻塞方法，避免同步客户端或阻塞 API
-占用业务 Worker 的协程调度线程。
+把会阻塞的 PHP 方法交给独立进程执行，让 Swoole 的业务进程在等待结果时还能处理其他请求。
 
-## 运行要求
+假设一个同步 SDK 需要 1 秒才能返回。把这段代码封装在 `Driver` 的 `slow()` 方法里，HTTP 请求的协程就能用一行代码调用它。
 
-- PHP 8.1 或更高版本
-- Swoole 5.1 或更高版本
-- 支持 Unix Socket 和进程信号的操作系统
+```php
+$reply = $invoker->invoke(2.0)->slow();
+```
 
-## 工作原理
+当前协程会等待结果，其他协程可以继续运行。`2.0` 表示调用方愿意等 **2 秒**，排队时间也算在内。
 
-1. 每个 `SyncInvoker` 挂载 `workerNum` 个同步 worker 和一个独立的 Watchdog 进程。每个同步 worker 监听独立的 Unix Socket。
-2. 每个同步 worker 串行执行阻塞任务。
-3. 每个 worker 成功监听 Socket 后，在共享 `Swoole\Table` 中登记 PID，并维护自己的 `isAvailable` 状态。
-4. 客户端优先随机选择一个空闲 worker。全部繁忙时，随机选择一个已启动的 worker 投递。
-5. 命令、参数和截止时间 `expireTime` 通过 Unix Socket 发送。等待中的连接由该 worker 的 Socket 队列承接。
-6. worker 串行处理连接，开始执行前跳过已经过期的请求。
-7. 客户端超时后关闭连接。默认情况下，已经开始的任务继续执行。调用方可通过 `limitWorkerLife()` 开启超时强杀。
+[快速开始](#快速开始) · [读取结果](#读取结果) · [调用流程](#调用流程) · [超时与强杀](#超时与强杀) · [编写 Driver](#编写-driver) · [配置参考](#配置参考) · [常见问题](#常见问题)
 
-共享表容量为 256 行。`workerNum` 允许设置为 1 到 256，超出范围会抛出 `InvalidArgumentException`。
+## 快速开始
 
-## 代码目录
+### 1. 安装
 
-- `src/SyncInvoker.php` 和 `src/Config.php` 提供服务挂载和配置入口。
-- `src/Client/` 管理调用、超时和返回状态。
-- `src/Driver/` 提供业务方法分发和生命周期钩子。
-- `src/Process/` 管理 worker 注册、选择、串行执行、超时监控和进程回收。
-- `src/Protocol/` 定义命令和数据包格式。
-- `src/Transport/` 封装 Unix Socket 客户端和两端共用的读包逻辑。
-- `src/Support/Deadline.php` 用单调时钟计算剩余时间。
-- `tests/Integration/` 覆盖跨模块的 Socket 调用流程。
+需要 PHP CLI 8.1+、Swoole 扩展 5.1+、Composer，以及支持 Unix Socket 和进程信号的操作系统。先确认命令行使用的 PHP 已加载 Swoole。
 
-## 安装
+```bash
+php -v
+php --ri swoole
+```
+
+在自己的 PHP 项目中，进入项目根目录，用 Composer 安装 Sync Invoker。
 
 ```bash
 composer require easyswoole/sync-invoker
 ```
 
-## 基本用法
+如果你已经在本仓库的源码目录里，改用 `composer install` 即可。
+
+> **`limitWorkerLife()` 仅在 `2.2.5` 之后的版本中提供。**可用 `composer show easyswoole/sync-invoker` 查看项目中安装的版本。
+
+### 2. 创建服务
+
+在项目根目录新建 `server.php`，与 `vendor/` 目录同级。示例把同一个慢方法放在两个路由下，方便对比默认超时和超时强杀的区别。
 
 ```php
 <?php
 
-use EasySwoole\SyncInvoker\Driver\AbstractDriver;
-use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
+use EasySwoole\SyncInvoker\Config;
+use EasySwoole\SyncInvoker\Driver\AbstractDriver;
 use EasySwoole\SyncInvoker\SyncInvoker;
-use EasySwoole\SyncInvoker\Process\Worker;
 use Swoole\Http\Request;
-use Swoole\Http\Response;
+use Swoole\Http\Response as HttpResponse;
 use Swoole\Http\Server;
 
-require 'vendor/autoload.php';
+require __DIR__ . '/vendor/autoload.php';
 
-final class Driver extends AbstractDriver
+// 同步 worker 执行这里的业务方法。
+final class DemoDriver extends AbstractDriver
 {
     public function plus(int $a, int $b): void
     {
         $this->response($a + $b);
     }
 
-    public function blockingTask(): void
+    public function slow(): void
     {
-        sleep(10);
+        sleep(1); // 模拟一次耗时 1 秒的同步 SDK 调用
         $this->response('done');
-    }
-
-    protected function actionNotFound(): void
-    {
-        $this->response([
-            'success' => false,
-            'error' => $this->getRequest()->getAction() . ' not found',
-        ]);
-    }
-
-    protected function onException(\Throwable $throwable): void
-    {
-        $this->response([
-            'success' => false,
-            'error' => $throwable->getMessage(),
-        ]);
     }
 }
 
 $config = new Config();
-$config->setWorkerNum(3);
-$config->setDriver(new Driver());
-$config->setOnWorkerStart(static function (Worker $worker): void {
-    echo 'sync worker started: ' . $worker->getArg()['workerIndex'] . PHP_EOL;
-});
+$config->setServerName('Demo');
+$config->setWorkerNum(1);
+$config->setDriver(new DemoDriver());
+
+$server = new Server('127.0.0.1', 9501);
+$server->set(['worker_num' => 1, 'enable_coroutine' => true]);
 
 $invoker = new SyncInvoker($config);
-$server = new Server('0.0.0.0', 9501);
+$invoker->attachServer($server); // 在 start() 前挂载一次
 
-// 必须在 Server::start() 前挂载自定义进程。
-$invoker->attachServer($server);
+// HTTP 业务进程在请求协程里发起调用。
+$server->on('request', static function (Request $request, HttpResponse $http) use ($invoker): void {
+    $reply = match ($request->server['request_uri']) {
+        '/slow'  => $invoker->invoke(0.2)->slow(),
+        '/limit' => $invoker->invoke(0.2)->limitWorkerLife()->slow(),
+        default => $invoker->invoke()->plus(20, 22),
+    };
 
-$server->on('request', static function (
-    Request $request,
-    Response $response
-) use ($invoker): void {
-    // 默认 timeout 为 15 秒。
-    $sum = $invoker->invoke()->plus(1, 2);
-
-    // timeout 单位为秒。客户端超时后关闭连接，已开始的任务继续执行。
-    $timeoutResult = $invoker->invoke(0.5)->blockingTask();
-
-    $response->end(json_encode([
-        'sum' => $sum->status === ResponseStatus::Ok ? $sum->result : null,
-        'sumStatus' => $sum->status->value,
-        'blockingTask' => $timeoutResult,
-    ], JSON_UNESCAPED_UNICODE));
+    $http->status(match ($reply->status) {
+        ResponseStatus::Ok => 200,
+        ResponseStatus::Timeout => 504,
+        ResponseStatus::TransportError => 502,
+    });
+    $http->header('Content-Type', 'application/json');
+    $http->end(json_encode($reply, JSON_THROW_ON_ERROR) . "\n");
 });
 
 $server->start();
 ```
 
-## 调用响应
+`$server` 的 `worker_num` 控制处理 HTTP 请求的业务进程数，`$config->setWorkerNum()` 控制执行 Driver 方法的同步进程数。两者可以独立设置。
 
-`$invoker->invoke()->plus(1, 2)` 返回 `EasySwoole\SyncInvoker\Client\Response`，包含三个只读字段。
+### 3. 启动并验证
 
-| 字段 | 含义 |
+在第一个终端启动服务，保持它运行。按 `Ctrl+C` 可以停止服务。
+
+```bash
+php server.php
+```
+
+在第二个终端访问首页。`plus(20, 22)` 在同步 worker 中执行，HTTP 请求拿到结果 `42`。
+
+```bash
+curl -sS http://127.0.0.1:9501/
+```
+
+```json
+{"status":"ok","result":42,"msg":""}
+```
+
+再请求 `/slow`。业务方法要运行 1 秒，但调用方只等 0.2 秒，因此通常约 200ms 后就会收到以下响应。
+
+```bash
+curl -sS http://127.0.0.1:9501/slow
+```
+
+```json
+{"status":"timeout","result":null,"msg":"Call deadline exceeded"}
+```
+
+**试试连续请求。** 等上一次请求的任务执行完（约 1 秒），再一起运行下面两行命令。第一行收到超时响应后，第二行马上请求首页并打印耗时。
+
+```bash
+curl -sS http://127.0.0.1:9501/slow
+curl -sS -w '第二次请求耗时 %{time_total} 秒\n' http://127.0.0.1:9501/
+```
+
+第二次请求通常要等约 **0.8 秒**。唯一的同步 worker 仍在执行 `slow()`，等它完成后才轮到 `plus()`。把 `setWorkerNum(1)` 改为 `setWorkerNum(2)`，重启服务再试，空闲的第二个 worker 就可以接手加法任务。
+
+最后，在 worker 空闲时请求 `/limit`，观察第一个终端的服务日志。
+
+```bash
+curl -sS http://127.0.0.1:9501/limit
+```
+
+客户端同样收到 `timeout`。这次负责监控超时的独立进程（Watchdog）会在扫描到超时任务时终止对应的同步 worker，日志中可能出现 `signal=9`。等 Swoole 拉起新进程，再访问首页仍会得到 `42`。详见[超时与强杀](#超时与强杀)。
+
+## 读取结果
+
+`$invoker->invoke()` 创建一个客户端。调用它的业务方法时才真正投递任务，并返回 [`Client\Response`](src/Client/Response.php)。示例中的 `$http` 是 Swoole 的 HTTP 响应，`$reply` 是 Sync Invoker 的调用结果。HTTP 状态码由示例自行映射。
+
+先判断 `$reply->status`，再取 `$reply->result`。三个字段均为只读属性。
+
+| `status` 枚举 | JSON 值 | 应该怎么处理 |
+| --- | --- | --- |
+| `ResponseStatus::Ok` | `ok` | 已收到业务结果。读取 `result`，合法值包括 `false` 和 `null`。 |
+| `ResponseStatus::Timeout` | `timeout` | 调用预算已耗尽。检查排队或执行耗时，重试前先确认是否已产生业务副作用。 |
+| `ResponseStatus::TransportError` | `transport_error` | 未能正常交换请求或响应。记录 `msg`，检查进程、Socket 和数据能否序列化。 |
+
+`Ok` 时 `msg` 为空字符串，另外两种状态的 `result` 均为 `null`。`msg` 供排查问题使用，程序分支应比较 [ResponseStatus](src/Client/ResponseStatus.php) 枚举。
+
+例如，Driver 调用 `$this->response(['found' => false])` 表示没有找到用户。只要结果正常送达，`status` 仍是 `Ok`，业务代码需要再判断 `$reply->result['found']`。
+
+## 调用流程
+
+一次调用涉及三个角色。**业务进程**发出请求并等待结果，**同步 worker** 执行 Driver 方法，**Watchdog** 独立检查开启了超时强杀的任务。普通调用的请求和响应直接在前两个进程之间传输。
+
+```mermaid
+flowchart TD
+    A["业务协程调用 plus(20, 22)"] --> B["客户端计算截止时间，查看 worker 状态"]
+    B --> C{"有空闲 worker 吗？"}
+    C -->|有| D["随机选择一个空闲 worker"]
+    C -->|全部繁忙| E["随机选择一个繁忙 worker"]
+    D --> F["连接所选 worker 的 Unix Socket 并发送请求"]
+    E --> F
+    F --> G["worker 处理完前一个连接，再接收本次请求"]
+    G --> H{"开始执行前已过期？"}
+    H -->|是| I["关闭连接，跳过业务方法"]
+    H -->|否| J["调用 Driver 的 plus 方法"]
+    J --> K{"还有时间，且响应写回成功？"}
+    K -->|是| L["客户端解码并返回调用结果"]
+    K -->|否| M["丢弃响应，结束本次处理"]
+```
+
+- **选 worker。** 同步 worker 监听成功后把进程 ID 和空闲状态写入共享表。只有 worker 修改自己的空闲状态。多个客户端可能同时选中同一个空闲 worker。如果所有 worker 都还没就绪或正在被终止，客户端会在剩余时间内等待。
+- **排队。** Unix Socket 是同一台机器上两个进程通信的通道。每个 worker 有自己的监听队列。客户端连接成功时，worker 可能还在执行上一个任务。请求一旦分配，就不会因其他 worker 空闲而转移。
+- **串行执行。** 同一个 worker 先完成当前任务、尝试回复并关闭连接，再调用 `accept()` 接收下一条连接。两个 worker 可以同时执行两个任务，单个 worker 同一时间只执行一个。
+
+## 超时与强杀
+
+### 超时从什么时候开始算
+
+`invoke(float $timeout = 15.0)` 的参数单位是**秒**，支持小数。省略时默认 15 秒。请传大于 0 的有限数值，不能传 `null`。传入 0、负数、`INF` 或 `NAN` 会抛出 `InvalidArgumentException`。
+
+客户端在调用具体业务方法时，用本机单调时钟算出截止时间 `expireTime`，自动随请求发送。等待 worker、编码、连接、发送、排队、执行和接收结果共用同一份时间预算。比如总预算为 500ms，排队和传输已花掉 350ms，执行和返回结果就只剩约 150ms。业务代码无需传入 `expireTime`。若本地序列化等同步操作长时间阻塞，客户端只能在操作返回后再次检查时间，实际等待可能更久。
+
+| 超时时任务在哪里 | 普通调用（`/slow`） | 开启 `limitWorkerLife()`（`/limit`） |
+| --- | --- | --- |
+| 还在排队 | 轮到它时检查截止时间，过期就跳过 | 同样跳过，不会终止正在执行上一笔任务的 worker |
+| 正在执行 Driver 或序列化结果 | 客户端停止等待，worker 继续执行 | 客户端停止等待，Watchdog 扫描到仍在执行的过期任务时终止该 worker |
+| 已经开始写回响应 | 回写失败时丢弃响应 | 登记已清除，不再强杀 |
+
+**收到 `Timeout` 不能证明任务没有执行。** 例如，订单已经写入数据库，客户端却没能及时收到响应。强杀也无法撤销已经发生的写入。涉及扣款、发消息或写文件时，重试前应先查业务状态，或使用同一个业务唯一键去重。
+
+### Watchdog 如何避免误杀
+
+以示例的 `/limit` 为例，下面展示 `slow()` 一直执行到 Watchdog 发现超时的情况。
+
+```mermaid
+sequenceDiagram
+    participant C as 业务协程
+    participant W as 同步 worker
+    participant R as 共享任务表
+    participant D as Watchdog
+    C->>W: 投递 slow，预算 200ms
+    W->>R: 登记任务 ID 和截止时间
+    Note over W: 执行 slow
+    Note over C: 约 200ms 后返回 Timeout，关闭连接
+    D->>R: 扫描过期任务，核对 ID 并尝试标记
+    alt 仍在执行同一任务，标记成功
+        R-->>D: 返回该 worker 的 PID
+        D->>W: 发送 SIGKILL
+        Note over W: Swoole 拉起替代进程
+    else 任务已完成，或已开始下一笔
+        R-->>D: 标记失败
+        Note over D: 跳过，不发送信号
+    end
+```
+
+- 每个 Invoker 启动一个独立的 Watchdog，默认每 **50ms** 检查一次。扫描间隔不延长客户端的等待时间。对于 200ms 的超时，通常在 200～250ms 之间发现超时，系统调度可能带来额外延迟。
+- 只有启用 `limitWorkerLife()` 的任务才登记。每个 worker 复用两个原子整数保存任务 ID 和截止时间。执行结束或异常时清理，强杀后由替代进程启动时重置。若任务在下一次扫描之前已结束并清除了登记，worker 可以继续服务。
+- 调用方进程意外退出也不会中断 Watchdog 的检查。断开连接不会立即取消已投递的请求，排队请求只要轮到执行时还没过期，就仍有可能执行。
+- `SIGKILL` 会跳过 worker 内的 `finally`、析构函数和进程退出回调。仅对可以中断、能够承受进程重启的操作开启此选项。
+
+`limitWorkerLife()` 返回一个新的客户端副本。下面两个调用各有自己的 2 秒预算，只有第二次开启强杀。
+
+```php
+$client = $invoker->invoke(2.0);
+$normal = $client->plus(1, 2);
+$limited = $client->limitWorkerLife()->slow();
+```
+
+### worker 退出时，后面排队的任务怎么办
+
+假设 A 正在执行，B 已连接到同一个 worker，等待它接收连接。
+
+| A 的情况 | A 的调用方 | 已排队的 B |
+| --- | --- | --- |
+| 普通调用超时，A 随后完成 | 收到 `Timeout` | worker 继续处理 B，若 B 已过期就跳过 |
+| A 被 Watchdog 强杀 | 预算用尽后收到 `Timeout` | 连接断开，通常收到 `TransportError` |
+| A 因 `pcntl_alarm()` 等原因导致进程异常退出 | 通常收到 `TransportError` | 连接断开，通常收到 `TransportError` |
+| A 是达到 `maxExecuteNum` 的最后一笔任务 | worker 先尝试回复 A，成功送达时收到 `Ok` | worker 回收，B 通常收到 `TransportError` |
+
+如果调用方先耗尽自己的预算，就会收到 `Timeout`。**新 worker 只接收新连接，旧队列不会转移，库不会自动重投。** 如果一个普通任务永久阻塞，该 worker 会一直繁忙。`maxExecuteNum` 只能在当前任务结束后触发回收。
+
+## 编写 Driver
+
+把示例里的 `sleep(1)` 替换为同步 SDK 调用时，注意以下几点。
+
+1. 继承 `AbstractDriver`，把允许调用的业务方法声明为 `public`。如果自定义构造函数，记得调用 `parent::__construct()`，让基类登记可调用的方法。辅助方法可以用 `private` 或 `protected`。以 `__` 开头的方法和基类自己的方法不会对外开放。
+2. 用 `$this->response($value)` 设置业务结果。只写 `return $value` 不会把值发给客户端。没有设置响应时，正常完成的调用得到 `Ok` 和 `null`。
+3. 每个同步 worker 复用自己的 Driver。框架会清除内部的请求和响应引用，业务自己定义的属性会保留。把单次请求的数据放在局部变量里，跨进程共享的数据存入数据库、Redis 或共享表。
+4. 参数和返回值要能用 PHP 的 `serialize()` 和 `unserialize()` 传输。优先传 ID、字符串和数组。不要传闭包、文件句柄或数据库连接。
+
+### 生命周期和异常处理
+
+| 钩子 | 何时调用 |
 | --- | --- |
-| `status` | `Ok`（`ok`）、`Timeout`（`timeout`）或 `TransportError`（`transport_error`），均为 `ResponseStatus` 枚举值。 |
-| `result` | `Ok` 时是 Driver 设置的业务结果，可以是 `null` 或 `false`。其他状态下为 `null`。 |
-| `msg` | 用于诊断的消息，成功时为空字符串。调用方根据 `status` 分支。 |
+| `onRequest(Command $command): bool` | 分发前调用。返回 `false` 可提前结束，本次不会调用业务方法和 `afterRequest()`。 |
+| `actionNotFound()` | 找不到可调用的方法时触发。默认抛出异常，可用 `$this->getRequest()->getAction()` 和 `$this->getRequest()->getArg()` 查看方法名和参数。 |
+| `afterRequest()` | 业务方法或 `actionNotFound()` 正常完成后调用。 |
+| `onException($throwable)` | 接收上述流程中抛出的原始异常。默认重新抛出，可能导致 worker 退出。客户端等待超时不会触发它。 |
 
-Driver 继续用 `$this->response($value)` 设置业务结果。
-
-请求或响应的序列化、反序列化抛出异常时，客户端收到 `TransportError`。Driver 业务异常由 `onException()` 处理。
-
-请求和响应沿用 4 字节无符号包体长度。单个包体最多可表示 4 GiB 减 1 字节，实际可传大小受 PHP 可用内存和超时预算影响。
-
-## Timeout 语义
-
-调用入口为：
-
-```php
-public function invoke(float $timeout = 15.0): Client
-```
-
-- 单位为秒，支持小数。
-- 默认值为 15 秒。
-- 不接受 `null`。
-- 必须是大于 `0` 的有限数值，否则抛出 `InvalidArgumentException`。
-- timeout 是单次调用的总预算。客户端从开始调用计算同一个 `expireTime`，等待 worker、连接、发送和接收都使用剩余时间。
-- worker 读完整个请求后才能取得 `expireTime`。收包时若连续 1 秒没有收到数据，worker 会关闭连接，继续处理下一笔。持续传输的请求允许超过 1 秒。
-- `expireTime` 使用同一台主机上的单调时钟。任务排队期间耗尽预算时，worker 关闭连接并跳过 Driver 调用。
-- 客户端超时或 Socket 通信失败时关闭连接，分别返回 `Timeout` 或 `TransportError` 状态。
-- 默认情况下，任务一旦开始便继续执行。执行完已经过期，或发送响应时连接断开，worker 会丢弃响应并处理下一个连接。
-- 默认情况下，如果任务一直阻塞，所在 worker 会持续繁忙，排在它后面的任务要等它恢复后才能处理。
-
-### 按调用开启超时强杀
-
-```php
-$result = $invoker->invoke(0.5)->limitWorkerLife()->blockingTask();
-```
-
-`limitWorkerLife()` 返回开启超时强杀的客户端副本。0.5 秒仍是整次调用的预算，包含排队时间。
-只有同步接收（`asyncAccept=false`）的 worker 能执行这类请求。若 worker 启用了异步接收，
-它会在进入 Driver 前拒绝请求，客户端收到 `TransportError`。
-
-客户端用完预算后关闭连接并返回 `Timeout`。**由独立的 Watchdog 进程发送 `SIGKILL`**。
-发起调用的业务 worker 即使意外退出或调度阻塞，也不影响 Watchdog 监控已经登记的任务。
-调用方断开连接不会立即取消任务。已经投递、仍在排队的请求轮到执行时，若未过期，仍可能执行。
-
-Watchdog 默认每 **50ms** 扫描一次。可以在挂载前用 `$config->setWatchdogInterval(20)` 调整为每 20ms 扫描一次。
-扫描间隔不改变客户端的超时预算。以 0.5 秒超时为例，Watchdog 通常在调用开始约 0.5 到 0.55 秒时发现超时，
-系统调度可能带来额外延迟。如果任务在超时后、下次扫描前结束并清除了登记，worker 会继续服务。
-
-只有开启 `limitWorkerLife()` 的调用才登记任务 ID 和截止时间。登记覆盖 Driver 执行和响应序列化，
-在写回 Socket 前清除。Watchdog 发现过期任务后，会再次核对任务 ID 并原子地标记为待终止，成功后才发送信号。
-排队任务超时不会终止正在执行其他任务的 worker，迟到的扫描结果也不会终止下一笔任务。
-
-任务登记使用一个共享序号和每个 worker 两个可复用的原子整数，分别保存任务 ID 和截止时间，不保留历史任务。
-任务完成、抛出异常或 worker 正常退出时会清理登记。被强杀时由替代进程在启动时重置自己的槽位。
-
-被强杀的 worker 上的其他排队连接会断开，库不会自动重投。
-Swoole Server 会拉起替代进程，日志中可能出现 `signal=9`。强杀会跳过 worker 内的 `finally`、
-析构函数和 shutdown 回调，已经产生的业务副作用可能保留。
-
-### Callback、事务与幂等性
-
-**任务投递后，客户端收到 `Timeout`，不能据此判断任务是否执行。**
-在截止时间附近，worker 可能刚通过过期检查并开始执行，客户端随即超时断开。任务也可能已经执行完成，
-但响应没能在截止时间前送达。只有 worker 在开始执行前发现任务已过期时，才会跳过该任务。
-对于事务、HTTP 请求、消息发送和文件写入等有副作用的任务，调用方重试时应使用业务唯一键或幂等 token 去重。
-
-## 异常处理
-
-`AbstractDriver::onException()` 默认会重新抛出异常。如果希望业务异常不再
-传播到 worker 进程边界，应在 Driver 中覆盖此方法，并且不要再次抛出：
+如果希望把业务异常转换为可识别的结果，可以在 Driver 类内覆盖下面的方法。此时调用方收到 `Ok` 后，还要检查 `result['success']`。
 
 ```php
 protected function onException(\Throwable $throwable): void
 {
-    $this->response([
-        'success' => false,
-        'error' => $throwable->getMessage(),
-    ]);
+    error_log($throwable->getMessage());
+    $this->response(['success' => false, 'error' => '处理失败']);
 }
 ```
 
-Driver callback 抛出的原始异常会直接传给 `onException()`。客户端超时不会触发这个回调。
+## 配置参考
 
-`onException()` 自身也不应抛出新的异常，否则异常会继续传播到自定义进程入口。
+在 `attachServer()` 前完成配置，并且只挂载一次。挂载时会确定进程数量、共享任务表大小和 Socket 路径。修改配置后重启服务使其生效。
 
-## Driver 必须无状态
+| 配置方法 | 默认值 | 用途 |
+| --- | --- | --- |
+| `setDriver()` | 需设置 | 传入一个 `AbstractDriver` 子类实例。 |
+| `setWorkerNum()` | `3` | 同步 worker 数量，允许 1～256。额外的 Watchdog 不计入这个数量。 |
+| `setMaxExecuteNum()` | `0` | 每个 worker 最多执行多少次任务。0 表示不限制，正整数可用于定期回收进程。 |
+| `setWatchdogInterval()` | `50` | Watchdog 扫描间隔，单位为**毫秒**，范围为 1～2147483647。 |
+| `setServerName()` | `EasySwoole` | 区分同一目录下的多个 Invoker，只允许非空 ASCII 字母和数字。 |
+| `setTempDir()` | `sys_get_temp_dir()` | 存放 Unix Socket 的目录。确保运行服务的用户能在其中创建文件。 |
+| `setOnWorkerStart()` | `null` | 每个同步 worker 启动时、监听 Socket 前执行的回调。 |
 
-Driver 实例不会为每次调用 clone。每个 worker 进程拥有自己独立的 Driver 实例，并且
-请求可分配到任一已启动的 worker。因此不要在 Driver 属性中保存以下状态：
+**定期回收。** 例如 `$config->setMaxExecuteNum(1000)` 表示每个 worker 在执行第 1000 笔任务后尝试回复并关闭连接，随后直接退出，不再标为空闲。只有进入 Driver 的任务才计数，排队过期的请求不计数。新 worker 从零开始计数。
 
-- 当前请求的数据
-- 调用次数或任务进度
-- 需要跨请求读取的临时结果
-- 需要在多个 worker 间保持一致的数据
+**多个实例。** Socket 文件名为 `SyncInvoker.<serverName>.<workerIndex>.sock`。同一目录下的两个实例可分别使用 `Orders` 和 `Reports`。名称重复会造成 Socket 路径冲突。在不区分大小写的文件系统上，名称还应有大小写以外的区别。
 
-需要共享状态时，应使用数据库、Redis、Swoole Table 或其他进程间共享机制。
-
-Driver 方法应通过 `$this->response()` 设置返回值：
-
-```php
-public function findUser(int $id): void
-{
-    $user = $this->syncClient->find($id);
-    $this->response($user);
-}
-```
-
-每次调用结束时，Driver 会释放内部保存的请求和响应引用。客户端只能调用 public 业务方法。
-以 `__` 开头的方法和 `AbstractDriver` 自身定义的方法不对外开放。找不到方法时，
-`actionNotFound()` 可以通过 `$this->getRequest()->getArg()` 读取原始参数。
-
-## Worker 并发和超时模型
-
-同一个 worker 只允许串行执行一个同步任务：
-
-- async accept 固定关闭，不提供配置开关。
-- 每个 worker 同一时间只执行一个同步任务。
-- 需要提高并行度时，应增加 `workerNum`，而不是开启 worker 内协程并发。
-- 空闲标记由 worker 更新，客户端用它优先选择空闲进程。同一个 worker 可以收到多个客户端的投递。
-- Socket 队列按各 worker 独立维护。投递到繁忙 worker 的请求留在该 worker 的队列里。
-
-### Worker 异常退出
-
-例如，worker 正在执行任务 A，任务 B 已经连接并在该 worker 的 Unix Socket 监听队列中等待。
-如果 A 触发 `pcntl_alarm()` 导致 worker 退出，旧连接随之关闭，B 不会执行。
-B 的客户端在发送或等待响应时检测到连接失败，会收到 `ResponseStatus::TransportError`。
-如果客户端的调用预算先耗尽，则会收到 `ResponseStatus::Timeout`。
-
-Swoole 拉起的新 worker 只接收新建立的连接。旧 worker 队列里的请求不会转移，Sync Invoker 也不会自动重投。
-
-### Worker 定期回收
-
-`maxExecuteNum` 是单个 worker 进程执行的任务数上限，默认 `0` 表示不限。只有进入 Driver 的请求才计数，
-排队过期的请求不计数。达到上限后，worker 会先完成当前任务并尝试发送响应，
-关闭连接后直接退出。Swoole 拉起的新 worker 从零开始计数。旧 Socket 上已排队的请求不会转移或自动重投。
-
-## 主要配置
+**初始化连接。** 在同步 worker 里创建该进程独享的 SDK 或数据库连接，避免在父进程打开连接再通过 fork 继承。可以把下面的代码放到入门示例的 `attachServer()` 之前。
 
 ```php
-$config = new Config();
-$config->setServerName('EasySwoole');
-$config->setWorkerNum(3);
-$config->setMaxExecuteNum(1000);
-$config->setWatchdogInterval(50); // 单位为毫秒，默认 50，必须为正整数。
-$config->setTempDir(sys_get_temp_dir());
-$config->setDriver(new Driver());
-$config->setOnWorkerStart(static function (Worker $worker): void {
-    // 初始化当前 worker 独享的同步客户端连接。
+$config->setOnWorkerStart(static function (\EasySwoole\SyncInvoker\Process\Worker $worker): void {
+    $index = $worker->getArg()['workerIndex'];
+    error_log("同步 worker {$index} 启动");
+    // 在这里初始化当前进程独享的连接。
 });
 ```
 
-请在 `attachServer()` 前完成配置。挂载时会确定 Socket 路径和共享任务表的大小，挂载后不支持动态修改配置。
+## 常见问题
 
-Socket 文件名为 `SyncInvoker.<serverName>.<workerIndex>.sock`。
-`serverName` 只接受非空的 ASCII 字母和数字。在同一个 `tempDir` 中运行多个 Invoker 时，
-请在挂载 Server 前为它们设置不同的名称。在不区分大小写的文件系统上，名称需要有大小写之外的区别。
-
-`onWorkerStart` 在同步 worker 进程内、监听 Socket 之前执行，适合创建只能在当前进程使用的数据库或第三方
-客户端连接。不要在父进程创建连接后再依赖 fork 复制到 worker。
-
-## Worker 信息
-
-`workerInfo()` 只返回已经登记的同步 worker，不包含 Watchdog。
+### 如何看哪些 worker 在忙
 
 ```php
 $workers = $invoker->workerInfo();
-
-// 示例：
 // [
 //     ['isAvailable' => 1, 'pId' => 12345],
 //     ['isAvailable' => 0, 'pId' => 12346],
 // ]
 ```
 
-`isAvailable` 为 `1` 表示可接收下一个连接，为 `0` 表示正在处理一个连接。`pId` 是对应同步 worker 的
-进程 ID。返回值是普通列表，不使用 worker 编号作为索引。尚未启动的 worker 不会出现
-在数组中。
+`pId` 是进程 ID。`isAvailable` 为 `1` 表示空闲，`0` 表示正在处理连接。这个列表是已登记同步 worker 的状态快照，不包含 Watchdog。列表下标不能当作 worker 编号，空闲状态也不能保证下一次请求无需排队。
 
-## 测试
+### 为什么收到 TransportError
+
+先查看 `$reply->msg`，再对照服务日志和 `workerInfo()` 排查。
+
+- 连接失败时，检查 Socket 目录、写入权限、实例名称冲突，以及 worker 是否正在重启。
+- 发送或接收中断时，检查进程是否异常退出、被 Watchdog 终止或达到回收次数。
+- 编码或解码失败时，检查参数和结果能否序列化，相关类能否在两端加载。
+- 若消息是 `limitWorkerLife requires a synchronous worker with asyncAccept=false`，说明 worker 无法启用超时强杀。标准挂载流程固定关闭异步接收。自定义 worker 若启用了异步接收，会在执行 Driver 前拒绝这类请求。
+
+### 大请求有大小限制吗
+
+库不提供额外的包大小上限配置。请求和响应都用 4 字节无符号整数记录包体长度，最大可表示 4 GiB 减 1 字节。实际传输还受 PHP 内存和调用预算限制。
+
+worker 读完包体后才知道 `expireTime`。收包时连续 1 秒没有收到新数据，它会关闭连接并继续处理下一笔。持续有数据到达时，传输可以超过 1 秒。
+
+## 源码与测试
+
+可以沿着一次请求的顺序阅读源码。
+
+| 关注点 | 入口 |
+| --- | --- |
+| 配置与挂载 | [Config](src/Config.php)、[SyncInvoker](src/SyncInvoker.php) |
+| 投递与选择进程 | [Client](src/Client/Client.php)、[WorkerPool](src/Process/WorkerPool.php)、[Deadline](src/Support/Deadline.php) |
+| 编解码与传输 | [Protocol](src/Protocol/Protocol.php)、[UnixClient](src/Transport/UnixClient.php)、[PacketReader](src/Transport/PacketReader.php) |
+| 执行与回复 | [Worker](src/Process/Worker.php)、[AbstractDriver](src/Driver/AbstractDriver.php) |
+| 任务登记与超时强杀 | [TaskRegistry](src/Process/TaskRegistry.php)、[Watchdog](src/Process/Watchdog.php) |
+
+在本仓库根目录运行测试。串行执行和排队过期见 [WorkerQueueTest](tests/Integration/WorkerQueueTest.php)，调用方退出和 Watchdog 接管见 [WorkerLifeTest](tests/Integration/WorkerLifeTest.php)。
 
 ```bash
+composer install
 composer test
 ```
