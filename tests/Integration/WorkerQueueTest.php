@@ -12,6 +12,8 @@ use EasySwoole\SyncInvoker\Client\Response;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Transport\UnixClient;
 use EasySwoole\SyncInvoker\Process\Worker;
+use EasySwoole\SyncInvoker\Process\WorkerPool;
+use EasySwoole\SyncInvoker\Process\TaskRegistry;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
@@ -23,6 +25,26 @@ use Swoole\Table;
 #[PreserveGlobalState(false)]
 final class WorkerQueueTest extends TestCase
 {
+    public function testBindFailureLeavesWorkerUnregistered(): void
+    {
+        $table = WorkerPool::createTable();
+        $processConfig = new UnixProcessConfig();
+        $processConfig->setSocketFile(sys_get_temp_dir() . '/si-missing-' . bin2hex(random_bytes(5)) . '/worker.sock');
+        $worker = new Worker($processConfig);
+        $failure = null;
+        Coroutine\run(static function () use ($worker, $table, &$failure): void {
+            try {
+                $worker->run(['config' => new Config(), 'workerTable' => $table, 'workerIndex' => 0]);
+            } catch (\Throwable $error) {
+                $failure = $error;
+            }
+        });
+
+        self::assertInstanceOf(\EasySwoole\Component\Process\Exception::class, $failure);
+        self::assertStringContainsString('bind', $failure->getMessage());
+        self::assertSame(0, $table->count());
+    }
+
     public function testWorkerExecutesQueuedCallsSerially(): void
     {
         $this->withWorker(function (string $path, Table $table, QueueDriver $driver): void {
@@ -113,6 +135,54 @@ final class WorkerQueueTest extends TestCase
         });
     }
 
+    public function testCodecFailuresReturnTransportErrorsAndLeaveWorkerUsable(): void
+    {
+        $this->withWorker(function (string $path, Table $table): void {
+            $client = new Client([$path], $table, 3.0);
+            $failures = [
+                $client->returnValue(static fn () => null),
+                $client->returnValue(new UnreadableValue()),
+                $client->unencodableResult(),
+                $client->unreadableResult(),
+            ];
+            foreach ($failures as $failure) {
+                self::assertSame(ResponseStatus::TransportError, $failure->status);
+                self::assertNotSame('', $failure->msg);
+            }
+            self::assertSame('ok', $client->returnValue('ok')->result);
+        });
+    }
+
+    public function testWorkerAcceptsContinuouslyArrivingBodyBeyondOneSecond(): void
+    {
+        $this->withWorker(function (string $path): void {
+            $command = new Command();
+            $command->setAction('record');
+            $command->setArg(['slow transfer']);
+            $command->setExpireTime(hrtime(true) / 1e9 + 4.0);
+            $packet = Protocol::pack(serialize($command));
+            $client = new UnixClient($path, 3.0);
+            self::assertSame(10, $client->send(substr($packet, 0, 10)));
+            Coroutine::sleep(0.6);
+            self::assertSame(10, $client->send(substr($packet, 10, 10)));
+            Coroutine::sleep(0.6);
+            self::assertSame(strlen($packet) - 20, $client->send(substr($packet, 20)));
+            self::assertSame(Protocol::pack(serialize('slow transfer')), $client->recv(1.0));
+        });
+    }
+
+    public function testStalledPacketReleasesWorkerForQueuedRequest(): void
+    {
+        $this->withWorker(function (string $path, Table $table, QueueDriver $driver): void {
+            $stalled = new UnixClient($path, 2.0);
+            self::assertSame(5, $stalled->send(pack('N', 100) . 'x'));
+            $probe = new Client([$path], $table, 3.0);
+            self::assertSame('next', $probe->record('next')->result);
+            self::assertSame(['next'], $driver->events);
+            self::assertFalse($stalled->recv(0.1));
+        });
+    }
+
     public function testLargeRequestAndResponseCanRoundTrip(): void
     {
         $this->withWorker(function (string $path, Table $table): void {
@@ -126,25 +196,55 @@ final class WorkerQueueTest extends TestCase
         });
     }
 
-    private function withWorker(callable $test): void
+    public function testLimitedCallsReuseTheSlotAndShutdownClearsIt(): void
+    {
+        $registry = null;
+        $this->withWorker(function (string $path, Table $table, QueueDriver $driver, TaskRegistry $tasks) use (&$registry): void {
+            $registry = $tasks;
+            $client = (new Client([$path], $table, 2.0, $tasks))->limitWorkerLife();
+            self::assertSame(ResponseStatus::TransportError, $client->unencodableResult()->status);
+            for ($i = 0; $i < 10; ++$i) {
+                self::assertSame($i, $client->returnValue($i)->result);
+            }
+
+            // Leave a registration behind to exercise the worker's shutdown path.
+            self::assertTrue($tasks->start(0, $tasks->nextId()));
+        });
+
+        $next = $registry->nextId();
+        self::assertTrue($registry->start(0, $next));
+        self::assertTrue($registry->finish(0, $next));
+    }
+
+    public function testAsyncWorkerRejectsLifeLimitBeforeExecutingDriver(): void
+    {
+        $this->withWorker(function (string $path, Table $table, QueueDriver $driver, TaskRegistry $tasks): void {
+            $client = new Client([0 => $path], $table, 2.0, $tasks);
+            $reply = $client->limitWorkerLife()->record('rejected');
+            self::assertSame(ResponseStatus::TransportError, $reply->status);
+            self::assertStringContainsString('asyncAccept=false', $reply->msg);
+            self::assertSame([], $driver->events);
+            self::assertSame('normal', $client->record('normal')->result);
+        }, asyncAccept: true);
+    }
+
+    private function withWorker(callable $test, bool $asyncAccept = false): void
     {
         $directory = sys_get_temp_dir() . '/si-' . bin2hex(random_bytes(5));
         self::assertTrue(mkdir($directory, 0700));
         $path = $directory . '/worker.sock';
         $failure = null;
         try {
-            Coroutine\run(static function () use ($path, $test, &$failure): void {
+            Coroutine\run(static function () use ($path, $test, $asyncAccept, &$failure): void {
                 $driver = new QueueDriver();
                 $config = new Config();
                 $config->setDriver($driver);
-                $table = new Table(256);
-                $table->column('isAvailable', Table::TYPE_INT, 1);
-                $table->column('pId', Table::TYPE_INT, 8);
-                $table->create();
+                $table = WorkerPool::createTable();
 
                 $processConfig = new UnixProcessConfig();
                 $processConfig->setSocketFile($path);
-                $processConfig->setAsyncCallback(false);
+                $processConfig->setAsyncCallback($asyncAccept);
+                $tasks = new TaskRegistry(1);
                 $worker = new class($processConfig) extends Worker {
                     public function getPid(): ?int
                     {
@@ -153,17 +253,16 @@ final class WorkerQueueTest extends TestCase
 
                     public function stop(): void
                     {
-                        if (isset($this->socketServer)) {
-                            $this->onShutDown();
-                        }
+                        $this->onShutDown();
                     }
                 };
-                Coroutine::create(static function () use ($worker, $config, $table, &$failure): void {
+                Coroutine::create(static function () use ($worker, $config, $table, $tasks, &$failure): void {
                     try {
                         $worker->run([
                             'config' => $config,
                             'workerIndex' => 0,
                             'workerTable' => $table,
+                            'tasks' => $tasks,
                         ]);
                     } catch (\Throwable $throwable) {
                         $failure = $throwable;
@@ -172,12 +271,13 @@ final class WorkerQueueTest extends TestCase
 
                 try {
                     $deadline = hrtime(true) / 1e9 + 2.0;
-                    while ($failure === null && !file_exists($path) && hrtime(true) / 1e9 < $deadline) {
+                    while ($failure === null && !$table->exists('0') && hrtime(true) / 1e9 < $deadline) {
                         Coroutine::sleep(0.001);
                     }
                     if ($failure === null) {
+                        self::assertSame(getmypid(), $table->get('0', 'pId'));
                         self::assertFileExists($path);
-                        $test($path, $table, $driver);
+                        $test($path, $table, $driver, $tasks);
                     }
                 } catch (\Throwable $throwable) {
                     $failure = $throwable;
@@ -251,6 +351,16 @@ final class QueueDriver extends AbstractDriver
         $this->response('held');
     }
 
+    public function unencodableResult(): void
+    {
+        $this->response(static fn () => null);
+    }
+
+    public function unreadableResult(): void
+    {
+        $this->response(new UnreadableValue());
+    }
+
     public function returnValue(mixed $value): void
     {
         $this->response($value);
@@ -260,5 +370,13 @@ final class QueueDriver extends AbstractDriver
     {
         $this->events[] = $value;
         $this->response($value);
+    }
+}
+
+final class UnreadableValue
+{
+    public function __unserialize(array $data): void
+    {
+        throw new \RuntimeException('Cannot deserialize value');
     }
 }

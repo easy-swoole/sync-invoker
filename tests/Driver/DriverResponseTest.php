@@ -17,6 +17,29 @@ final class DriverResponseTest extends TestCase
         self::assertSame($expected, $driver->__hook($this->command($action)));
     }
 
+    public function testDriverReleasesRequestAndResponseWhenCallEnds(): void
+    {
+        $driver = new ResponseDriver();
+        $request = $this->command('makeResult');
+        $inputRef = \WeakReference::create($request);
+        $result = $driver->__hook($request);
+        $outputRef = \WeakReference::create($result);
+        unset($request, $result);
+
+        self::assertNull($inputRef->get());
+        self::assertNull($outputRef->get());
+    }
+
+    public function testMissingActionAndMagicMethodsUseFallbackWithoutForwardingArguments(): void
+    {
+        $driver = new ResponseDriver();
+        foreach (['missing', '__serialize', '__unserialize'] as $name) {
+            $request = $this->command($name);
+            $request->setArg(['unknownNamedArg' => 'value']);
+            self::assertSame('missing: ' . $name, $driver->__hook($request));
+        }
+    }
+
     public static function nextRequests(): array
     {
         return [
@@ -39,6 +62,25 @@ final class ResponseDriver extends AbstractDriver
     public function respond(): void
     {
         $this->response('first');
+    }
+
+    public function makeResult(): void
+    {
+        $this->response(new \stdClass());
+    }
+
+    public function __serialize(): array
+    {
+        return [];
+    }
+
+    public function __unserialize(array $data): void
+    {
+    }
+
+    protected function actionNotFound(): void
+    {
+        $this->response('missing: ' . $this->getRequest()->getAction());
     }
 
     public function noResponse(): void

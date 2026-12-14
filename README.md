@@ -13,22 +13,23 @@
 
 1. `SyncInvoker` 创建多个自定义进程，每个进程监听独立的 Unix Socket。
 2. 每个进程串行执行一个同步阻塞任务。
-3. 每个 worker 在共享 `Swoole\Table` 中登记 PID，并维护自己的 `isAvailable` 状态。
+3. 每个 worker 成功监听 Socket 后，在共享 `Swoole\Table` 中登记 PID，并维护自己的 `isAvailable` 状态。
 4. 客户端优先随机选择一个空闲 worker。全部繁忙时，随机选择一个已启动的 worker 投递。
 5. 命令、参数和截止时间 `expireTime` 通过 Unix Socket 发送。等待中的连接由该 worker 的 Socket 队列承接。
 6. worker 串行处理连接，开始执行前跳过已经过期的请求。
-7. 客户端超时后关闭连接。已经开始的任务继续执行。
+7. 客户端超时后关闭连接。默认情况下，已经开始的任务继续执行。调用方可通过 `limitWorkerLife()` 开启超时强杀。
 
-共享表固定创建 256 行容量。实际同步进程数量由 `workerNum` 决定，不应超过 256。
+共享表容量为 256 行。`workerNum` 允许设置为 1 到 256，超出范围会抛出 `InvalidArgumentException`。
 
 ## 代码目录
 
 - `src/SyncInvoker.php` 和 `src/Config.php` 提供服务挂载和配置入口。
 - `src/Client/` 管理调用、超时和返回状态。
 - `src/Driver/` 提供业务方法分发和生命周期钩子。
-- `src/Process/` 管理 worker 的串行执行和进程回收。
+- `src/Process/` 管理 worker 注册、选择、串行执行、任务 ID 和进程回收。
 - `src/Protocol/` 定义命令和数据包格式。
-- `src/Transport/` 封装 Unix Socket 客户端。
+- `src/Transport/` 封装 Unix Socket 客户端和两端共用的读包逻辑。
+- `src/Support/Deadline.php` 用单调时钟计算剩余时间。
 - `tests/Integration/` 覆盖跨模块的 Socket 调用流程。
 
 ## 安装
@@ -128,6 +129,8 @@ $server->start();
 
 Driver 继续用 `$this->response($value)` 设置业务结果。
 
+请求或响应的序列化、反序列化抛出异常时，客户端收到 `TransportError`。Driver 业务异常由 `onException()` 处理。
+
 请求和响应沿用 4 字节无符号包体长度。单个包体最多可表示 4 GiB 减 1 字节，实际可传大小受 PHP 可用内存和超时预算影响。
 
 ## Timeout 语义
@@ -142,11 +145,34 @@ public function invoke(float $timeout = 15.0): Client
 - 默认值为 15 秒。
 - 不接受 `null`。
 - 必须是大于 `0` 的有限数值，否则抛出 `InvalidArgumentException`。
-- timeout 是单次调用的总预算。客户端从开始调用计算同一个 `expireTime`，连接、发送和接收都使用剩余时间。
+- timeout 是单次调用的总预算。客户端从开始调用计算同一个 `expireTime`，等待 worker、连接、发送和接收都使用剩余时间。
+- worker 读完整个请求后才能取得 `expireTime`。收包时若连续 1 秒没有收到数据，worker 会关闭连接，继续处理下一笔。持续传输的请求允许超过 1 秒。
 - `expireTime` 使用同一台主机上的单调时钟。任务排队期间耗尽预算时，worker 关闭连接并跳过 Driver 调用。
 - 客户端超时或 Socket 通信失败时关闭连接，分别返回 `Timeout` 或 `TransportError` 状态。
-- 任务一旦开始便继续执行。执行完已经过期，或发送响应时连接断开，worker 会丢弃响应并处理下一个连接。
-- 如果任务一直阻塞，所在 worker 会持续繁忙，排在它后面的任务要等它恢复后才能处理。
+- 默认情况下，任务一旦开始便继续执行。执行完已经过期，或发送响应时连接断开，worker 会丢弃响应并处理下一个连接。
+- 默认情况下，如果任务一直阻塞，所在 worker 会持续繁忙，排在它后面的任务要等它恢复后才能处理。
+
+### 按调用开启超时强杀
+
+```php
+$result = $invoker->invoke(0.5)->limitWorkerLife()->blockingTask();
+```
+
+`limitWorkerLife()` 返回开启超时强杀的客户端副本。0.5 秒仍是整次调用的预算，包含排队时间。
+只有同步接收（`asyncAccept=false`）的 worker 能执行这类请求。若 worker 启用了异步接收，
+它会在进入 Driver 前拒绝请求，客户端收到 `TransportError`。
+
+调用方检测到超时时，只有本次任务 ID 仍登记在该 worker 上，并且调用方成功将它原子地标为待终止，
+调用方进程才会向该 worker 发送 `SIGKILL`。任务 ID 从进入 Driver 前一直保留到响应序列化结束，在写回 Socket 前清除。
+因此，响应对象的 `__serialize()` 阻塞时仍可触发强杀。请求还在排队、正在写回响应或 worker 已开始下一笔任务时，
+本次超时不会触发强杀。超时处理依赖调用方运行，调用方进程退出或调度阻塞会影响信号发送。
+
+任务登记使用一个共享序号和每个 worker 一个可复用的原子整数，不保留历史任务。任务完成或抛出异常时会清除登记。
+worker 正常退出时清空自己的槽位。被强杀时无法执行清理，由替代进程在启动时重置该槽位。共享序号继续递增，防止迟到的超时操作匹配新任务。
+
+发起强杀的调用返回 `Timeout`。旧 worker 上的其他排队连接会断开，库不会自动重投。
+Swoole Server 会拉起替代进程，日志中可能出现 `signal=9`。强杀会跳过 worker 内的 `finally`、
+析构函数和 shutdown 回调，已经产生的业务副作用可能保留。
 
 ### Callback、事务与幂等性
 
@@ -170,7 +196,7 @@ protected function onException(\Throwable $throwable): void
 }
 ```
 
-Driver callback 抛出的原始异常会直接传给 `onException()`。客户端 timeout 只会关闭连接。
+Driver callback 抛出的原始异常会直接传给 `onException()`。客户端超时不会触发这个回调。
 
 `onException()` 自身也不应抛出新的异常，否则异常会继续传播到自定义进程入口。
 
@@ -196,8 +222,9 @@ public function findUser(int $id): void
 }
 ```
 
-只有 public 方法能够被客户端调用。private、protected 方法以及 Driver 内部生命周期
-方法不会作为远程调用入口。
+每次调用结束时，Driver 会释放内部保存的请求和响应引用。客户端只能调用 public 业务方法。
+以 `__` 开头的方法和 `AbstractDriver` 自身定义的方法不对外开放。找不到方法时，
+`actionNotFound()` 可以通过 `$this->getRequest()->getArg()` 读取原始参数。
 
 ## Worker 并发和超时模型
 
@@ -238,11 +265,13 @@ $config->setOnWorkerStart(static function (Worker $worker): void {
 });
 ```
 
+请在 `attachServer()` 前完成配置。挂载时会确定 Socket 路径和共享任务表的大小，挂载后不支持动态修改配置。
+
 Socket 文件名为 `SyncInvoker.<serverName>.<workerIndex>.sock`。
 `serverName` 只接受非空的 ASCII 字母和数字。在同一个 `tempDir` 中运行多个 Invoker 时，
 请在挂载 Server 前为它们设置不同的名称。在不区分大小写的文件系统上，名称需要有大小写之外的区别。
 
-`onWorkerStart` 在同步 worker 进程内执行，适合创建只能在当前进程使用的数据库或第三方
+`onWorkerStart` 在同步 worker 进程内、监听 Socket 之前执行，适合创建只能在当前进程使用的数据库或第三方
 客户端连接。不要在父进程创建连接后再依赖 fork 复制到 worker。
 
 ## Worker 信息

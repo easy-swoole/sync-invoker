@@ -6,6 +6,7 @@ namespace EasySwoole\SyncInvoker;
 
 use EasySwoole\Spl\SplBean;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
+use EasySwoole\SyncInvoker\Process\WorkerPool;
 
 class Config extends SplBean
 {
@@ -24,6 +25,9 @@ class Config extends SplBean
 
     public function setWorkerNum(int $workerNum): void
     {
+        if ($workerNum < 1 || $workerNum > WorkerPool::CAPACITY) {
+            throw new \InvalidArgumentException('workerNum must be between 1 and ' . WorkerPool::CAPACITY);
+        }
         $this->workerNum = $workerNum;
     }
 
@@ -84,6 +88,10 @@ class Config extends SplBean
         if (array_key_exists('serverName', $data)) {
             $this->setServerName($data['serverName']);
             unset($data['serverName']);
+        }
+        if (array_key_exists('workerNum', $data)) {
+            $this->setWorkerNum($data['workerNum']);
+            unset($data['workerNum']);
         }
         if (array_key_exists('maxExecuteNum', $data)) {
             $this->setMaxExecuteNum($data['maxExecuteNum']);

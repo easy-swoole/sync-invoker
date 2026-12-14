@@ -93,6 +93,23 @@ final class SyncInvokerTest extends TestCase
         $config->restore(['maxExecuteNum' => -1]);
     }
 
+    public function testWorkerCountMustFitTheSharedTable(): void
+    {
+        $config = new Config(['workerNum' => 1]);
+        self::assertSame(1, $config->getWorkerNum());
+        $config->setWorkerNum(256);
+        self::assertSame(256, $config->getWorkerNum());
+        try {
+            $config->setWorkerNum(0);
+            self::fail('A pool needs at least one worker');
+        } catch (\InvalidArgumentException) {
+            self::assertSame(256, $config->getWorkerNum());
+        }
+
+        $this->expectException(\InvalidArgumentException::class);
+        new Config(['workerNum' => 257]);
+    }
+
     public function testGeneratedWorkersDisableAsyncAccept(): void
     {
         $invoker = new SyncInvoker();

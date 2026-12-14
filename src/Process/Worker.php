@@ -1,98 +1,152 @@
 <?php
 
-
 namespace EasySwoole\SyncInvoker\Process;
-
 
 use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\PacketReader;
 use Swoole\Coroutine\Socket;
 use Swoole\Process;
-use Swoole\Table;
+use Swoole\Timer;
 
 class Worker extends AbstractUnixProcess
 {
     private Config $config;
-    private Table $workerTable;
+    private WorkerPool $pool;
+    private ?TaskRegistry $tasks;
     private int $workerIndex;
     private int $executed = 0;
+    private bool $retiring = false;
+    private bool $registered = false;
 
     public function run(mixed $arg): void
     {
-        /** @var Config $config */
-        $config = $arg['config'];
-        $this->config = $config;
-        $this->workerTable = $arg['workerTable'];
+        $this->config = $arg['config'];
         $this->workerIndex = $arg['workerIndex'];
-        if(is_callable($config->getOnWorkerStart())){
-            call_user_func($config->getOnWorkerStart(),$this);
+        $this->tasks = $arg['tasks'] ?? null;
+        $this->pool = new WorkerPool($arg['workerTable'], $this->tasks);
+        // SIGKILL bypasses cleanup, so also clear the previous worker's slot on startup.
+        $this->pool->unregister($this->workerIndex);
+        $onStart = $this->config->getOnWorkerStart();
+        if ($onStart !== null) {
+            $onStart($this);
         }
-        $this->workerTable->set(
-            (string) $this->workerIndex,
-            [
-                'isAvailable' => 1,
-                'pId' => (int) ($this->getPid() ?? getmypid())
-            ]
-        );
-        parent::run($arg);
+
+        // The parent publishes socketServer only after bind() and listen() succeed.
+        $timer = Timer::tick(1, function (int $timerId): void {
+            if (isset($this->socketServer)) {
+                Timer::clear($timerId);
+                $this->registerOnce();
+            }
+        });
+        if ($timer === false) {
+            throw new \RuntimeException('Could not schedule worker registration');
+        }
+        try {
+            parent::run($arg);
+        } finally {
+            if (Timer::exists($timer)) {
+                Timer::clear($timer);
+            }
+            $this->pool->unregister($this->workerIndex);
+        }
+    }
+
+    protected function onShutDown(): void
+    {
+        // Startup may fail before the parent initializes the listening socket.
+        if (isset($this->socketServer)) {
+            parent::onShutDown();
+        } else {
+            $this->isShutDown = true;
+        }
+    }
+
+    private function registerOnce(): void
+    {
+        if (!$this->registered && !$this->isShutDown) {
+            $this->pool->register($this->workerIndex, $this->getPid() ?: getmypid());
+            $this->registered = true;
+        }
     }
 
     public function onAccept(Socket $socket): void
     {
-        $this->setAvailable(false);
-        $recycle = false;
+        $this->registerOnce();
+        $this->pool->setAvailable($this->workerIndex, false);
         try {
-            $header = $socket->recvAll(Protocol::HEADER_SIZE, 1);
-            if (!is_string($header) || strlen($header) !== Protocol::HEADER_SIZE) {
+            $packet = PacketReader::read($socket);
+            if ($packet === false) {
                 return;
             }
-            $length = Protocol::packDataLength($header);
-            if ($length === 0) {
+            $command = Protocol::decodeCommand($packet);
+            unset($packet);
+            if ($command === null) {
+                $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), 1);
                 return;
             }
-            $data = PacketReader::readBody($socket, $length, 1.0);
-            if ($data === false) {
-                return;
-            }
-
-            $command = unserialize($data);
-            $expireTime = $command instanceof Command ? $command->getExpireTime() : null;
-            if ($expireTime === null || !is_finite($expireTime) || $expireTime <= hrtime(true) / 1e9) {
+            $expireTime = $command->getExpireTime();
+            if ($expireTime === null || !is_finite($expireTime)) {
                 return;
             }
 
-            $driver = $this->config->getDriver();
-            $maxExecuteNum = $this->config->getMaxExecuteNum();
-            $recycle = $maxExecuteNum > 0 && ++$this->executed >= $maxExecuteNum;
-            $reply = $driver->__hook($command);
-            if ($expireTime <= hrtime(true) / 1e9) {
+            $deadline = new Deadline($expireTime);
+            if ($deadline->isExpired()) {
                 return;
             }
-            $packet = Protocol::pack(serialize($reply));
-            $remaining = $expireTime - hrtime(true) / 1e9;
-            if ($remaining > 0) {
-                $socket->sendAll($packet, $remaining);
+            $reply = $this->execute($command, $deadline);
+            $remaining = $deadline->remaining();
+            if ($reply !== null && $remaining > 0) {
+                $socket->sendAll($reply, $remaining);
             }
         } finally {
             $socket->close();
-            if ($recycle) {
+            if ($this->retiring) {
                 $this->isShutDown = true;
-                $this->workerTable->del((string) $this->workerIndex);
+                $this->pool->unregister($this->workerIndex);
                 Process::kill(getmypid(), SIGTERM);
             } else {
-                $this->setAvailable(true);
+                $this->pool->setAvailable($this->workerIndex, true);
             }
         }
     }
 
-    private function setAvailable(bool $available): void
+    private function execute(Command $command, Deadline $deadline): ?string
     {
-        $this->workerTable->set(
-            (string) $this->workerIndex,
-            ['isAvailable' => (int) $available]
-        );
+        $taskId = $command->getTaskId();
+        if ($taskId !== null && (
+            $this->getConfig()->isAsyncCallback() || !$this->tasks?->start($this->workerIndex, $taskId)
+        )) {
+            return Protocol::pack(Protocol::LIFE_LIMIT_UNAVAILABLE);
+        }
+
+        try {
+            // A timeout can race with publishing the ID.
+            if ($deadline->isExpired()) {
+                return null;
+            }
+            $driver = $this->config->getDriver();
+            $limit = $this->config->getMaxExecuteNum();
+            if ($limit > 0 && ++$this->executed >= $limit) {
+                $this->retiring = true;
+            }
+            $result = $driver->__hook($command);
+            if ($deadline->isExpired()) {
+                return null;
+            }
+            try {
+                return Protocol::encode($result);
+            } catch (\Throwable) {
+                return Protocol::pack(Protocol::INVALID_RESPONSE);
+            }
+        } finally {
+            if ($taskId !== null && !$this->tasks->finish($this->workerIndex, $taskId)) {
+                // A pending signal must never affect a subsequent call.
+                $this->retiring = true;
+            }
+        }
     }
 }

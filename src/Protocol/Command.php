@@ -10,6 +10,17 @@ class Command
     protected array $arg = [];
     // Absolute deadline in seconds on the local monotonic clock.
     protected ?float $expireTime = null;
+    private ?int $taskId = null;
+
+    public function getTaskId(): ?int
+    {
+        return $this->taskId;
+    }
+
+    public function setTaskId(int $taskId): void
+    {
+        $this->taskId = $taskId;
+    }
 
     public function getAction(): ?string
     {

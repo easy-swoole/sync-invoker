@@ -2,26 +2,43 @@
 
 namespace EasySwoole\SyncInvoker\Client;
 
+use EasySwoole\SyncInvoker\Process\TaskRegistry;
+use EasySwoole\SyncInvoker\Process\WorkerPool;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\UnixClient;
-use Swoole\Coroutine;
 use Swoole\Table;
 
 class Client
 {
+    private bool $limitWorkerLife = false;
+    private WorkerPool $pool;
+
     /** @param array<int, string> $sockets */
     public function __construct(
         private array $sockets,
-        private Table $workerTable,
-        private float $timeout
+        Table $workerTable,
+        private float $timeout,
+        private ?TaskRegistry $tasks = null
     ) {
+        $this->pool = new WorkerPool($workerTable, $tasks);
+    }
+
+    public function limitWorkerLife(): self
+    {
+        if ($this->tasks === null) {
+            throw new \LogicException('limitWorkerLife requires a shared task registry');
+        }
+        $client = clone $this;
+        $client->limitWorkerLife = true;
+        return $client;
     }
 
     public function __call(string $name, array $arguments): Response
     {
-        $expireTime = hrtime(true) / 1e9 + $this->timeout;
-        $workerId = $this->waitForWorker($expireTime);
+        $deadline = Deadline::after($this->timeout);
+        $workerId = $this->pool->waitForWorker($this->sockets, $deadline);
         if ($workerId === null) {
             return $this->timeoutResponse();
         }
@@ -29,55 +46,58 @@ class Client
         $command = new Command();
         $command->setArg($arguments);
         $command->setAction($name);
-        $command->setExpireTime($expireTime);
-        $packet = Protocol::pack(serialize($command));
-        $remaining = $expireTime - hrtime(true) / 1e9;
+        $command->setExpireTime($deadline->expireTime);
+        if ($this->limitWorkerLife) {
+            $command->setTaskId($this->tasks->nextId());
+        }
+        try {
+            $packet = Protocol::encode($command);
+        } catch (\Throwable) {
+            return $deadline->isExpired()
+                ? $this->timeoutResponse()
+                : new Response(ResponseStatus::TransportError, msg: 'Could not encode request');
+        }
+        $response = $this->exchange($workerId, $packet, $deadline);
+        $taskId = $command->getTaskId();
+        if ($taskId !== null && $response->status === ResponseStatus::Timeout) {
+            $this->pool->terminateIfRunning($workerId, $taskId);
+        }
+        return $response;
+    }
+
+    private function exchange(int $workerId, string $packet, Deadline $deadline): Response
+    {
+        $remaining = $deadline->remaining();
         if ($remaining <= 0) {
             return $this->timeoutResponse();
         }
         $client = new UnixClient($this->sockets[$workerId], $remaining);
         try {
             if (!$client->isConnected()) {
-                return $this->socketFailure($client, $expireTime, 'connect');
+                return $this->socketFailure($client, $deadline, 'connect');
             }
 
-            $remaining = $expireTime - hrtime(true) / 1e9;
+            $remaining = $deadline->remaining();
             if ($remaining <= 0) {
                 return $this->timeoutResponse();
             }
             if ($client->send($packet, $remaining) !== strlen($packet)) {
-                return $this->socketFailure($client, $expireTime, 'send request');
+                return $this->socketFailure($client, $deadline, 'send request');
             }
 
-            $remaining = $expireTime - hrtime(true) / 1e9;
-            if ($remaining <= 0) {
-                return $this->timeoutResponse();
-            }
-            $data = $client->recv($remaining);
+            $data = $client->recv($deadline);
             if ($data === false || $data === '') {
-                return $this->socketFailure($client, $expireTime, 'receive response');
+                return $this->socketFailure($client, $deadline, 'receive response');
             }
-            if (hrtime(true) / 1e9 >= $expireTime) {
+            if ($deadline->isExpired()) {
                 return $this->timeoutResponse();
             }
 
-            return $this->decodeResponse($data, $expireTime);
+            $response = Protocol::decodeResponse($data);
+            return $deadline->isExpired() ? $this->timeoutResponse() : $response;
         } finally {
             $client->close();
         }
-    }
-
-    private function decodeResponse(string $data, float $expireTime): Response
-    {
-        $payload = Protocol::unpack($data);
-        $result = @unserialize($payload);
-        if (hrtime(true) / 1e9 >= $expireTime) {
-            return $this->timeoutResponse();
-        }
-        if ($result === false && $payload !== 'b:0;') {
-            return new Response(ResponseStatus::TransportError, msg: 'Invalid worker response');
-        }
-        return new Response(ResponseStatus::Ok, $result);
     }
 
     private function timeoutResponse(): Response
@@ -85,49 +105,13 @@ class Client
         return new Response(ResponseStatus::Timeout, msg: 'Call deadline exceeded');
     }
 
-    private function socketFailure(UnixClient $client, float $expireTime, string $operation): Response
+    private function socketFailure(UnixClient $client, Deadline $deadline, string $operation): Response
     {
         $error = $client->getErrorCode();
-        if (hrtime(true) / 1e9 >= $expireTime || (defined('SOCKET_ETIMEDOUT') && $error === SOCKET_ETIMEDOUT)) {
+        if ($deadline->isExpired() || (defined('SOCKET_ETIMEDOUT') && $error === SOCKET_ETIMEDOUT)) {
             return $this->timeoutResponse();
         }
 
         return new Response(ResponseStatus::TransportError, msg: "Could not {$operation} (socket error {$error})");
-    }
-
-    private function waitForWorker(float $expireTime): ?int
-    {
-        $workerId = $this->selectWorker();
-        while ($workerId === null && hrtime(true) / 1e9 < $expireTime) {
-            if (Coroutine::getCid() >= 0) {
-                Coroutine::sleep(0.001);
-            } else {
-                usleep(1000);
-            }
-            $workerId = $this->selectWorker();
-        }
-        return $workerId;
-    }
-
-    private function selectWorker(): ?int
-    {
-        $idle = [];
-        $busy = [];
-        foreach (array_keys($this->sockets) as $workerId) {
-            $worker = $this->workerTable->get((string) $workerId);
-            if ($worker === false || $worker['pId'] <= 0) {
-                continue;
-            }
-            if ($worker['isAvailable'] === 1) {
-                $idle[] = $workerId;
-            } else {
-                $busy[] = $workerId;
-            }
-        }
-        $candidates = $idle ?: $busy;
-        if ($candidates === []) {
-            return null;
-        }
-        return $candidates[array_rand($candidates)];
     }
 }

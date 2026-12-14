@@ -2,7 +2,7 @@
 
 namespace EasySwoole\SyncInvoker\Transport;
 
-use EasySwoole\SyncInvoker\Protocol\Protocol;
+use EasySwoole\SyncInvoker\Support\Deadline;
 use Swoole\Coroutine\Socket;
 
 class UnixClient
@@ -42,22 +42,14 @@ class UnixClient
         return $this->socket->sendAll($rawData, $timeout ?: $this->timeout);
     }
 
-    public function recv(float $timeout = 0.1): string|false
+    public function recv(float|Deadline $timeout = 0.1): string|false
     {
         if (!$this->connected) {
             return false;
         }
 
-        $timeout = $timeout ?: $this->timeout;
-        $deadline = hrtime(true) / 1e9 + $timeout;
-        $header = $this->socket->recvAll(Protocol::HEADER_SIZE, $timeout);
-        if ($header === false || strlen($header) !== Protocol::HEADER_SIZE) {
-            return false;
-        }
-
-        $length = Protocol::packDataLength($header);
-        $body = PacketReader::readBody($this->socket, $length, $deadline - hrtime(true) / 1e9);
-        return $body === false ? false : $header . $body;
+        $deadline = $timeout instanceof Deadline ? $timeout : Deadline::after($timeout ?: $this->timeout);
+        return PacketReader::read($this->socket, $deadline);
     }
 
     public function getErrorCode(): int

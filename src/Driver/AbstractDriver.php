@@ -8,30 +8,21 @@ use EasySwoole\SyncInvoker\Protocol\Command;
 
 abstract class AbstractDriver
 {
-    /** @var list<string> */
+    /** @var array<string, true> */
     private array $allowMethods = [];
     private ?Command $request = null;
     private mixed $response = null;
 
     public function __construct()
     {
-        //支持在子类控制器中以private，protected来修饰某个方法不可见
-        $list = [];
-        $ref = new \ReflectionClass(static::class);
-        $public = $ref->getMethods(\ReflectionMethod::IS_PUBLIC);
-        foreach ($public as $item) {
-            $list[] = $item->getName();
+        $class = new \ReflectionClass(static::class);
+        $internal = new \ReflectionClass(self::class);
+        foreach ($class->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+            $name = $method->getName();
+            if (!str_starts_with($name, '__') && !$internal->hasMethod($name)) {
+                $this->allowMethods[$name] = true;
+            }
         }
-        $this->allowMethods = array_diff($list,
-            [
-                '__hook', '__destruct',
-                '__clone', '__construct', '__call',
-                '__callStatic', '__get', '__set',
-                '__isset', '__unset', '__sleep',
-                '__wakeup', '__toString', '__invoke',
-                '__set_state', '__clone', '__debugInfo','response'
-            ]
-        );
     }
 
     public function __hook(Command $command): mixed
@@ -39,23 +30,25 @@ abstract class AbstractDriver
         $this->request = $command;
         $this->response = null;
         try {
-            if($this->onRequest($command) === false){
+            if (!$this->onRequest($command)) {
                 return $this->response;
             }
-            if (in_array($command->getAction(), $this->allowMethods)) {
-                $actionName = $command->getAction();
+            $action = $command->getAction();
+            if (isset($this->allowMethods[$action])) {
+                $this->{$action}(...$command->getArg());
             } else {
-                $actionName = 'actionNotFound';
+                $this->actionNotFound();
             }
-            call_user_func([$this,$actionName],...$command->getArg());
             $this->afterRequest();
             return $this->response;
         } catch (\Throwable $throwable) {
             $this->onException($throwable);
             return $this->response;
+        } finally {
+            $this->request = null;
+            $this->response = null;
         }
     }
-
 
     protected function onRequest(Command $command): bool
     {
@@ -79,7 +72,7 @@ abstract class AbstractDriver
 
     protected function actionNotFound(): void
     {
-        throw new Exception("action {$this->getRequest()->getAction()} not exit");
+        throw new Exception("action {$this->getRequest()->getAction()} not found");
     }
 
     protected function onException(\Throwable $throwable): void
