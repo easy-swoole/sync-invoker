@@ -2,58 +2,52 @@
 
 namespace EasySwoole\SyncInvoker\Transport;
 
+use EasySwoole\SyncInvoker\Client\Response;
+use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use Swoole\Coroutine\Socket;
 
-class UnixClient
+final class UnixClient
 {
-    private Socket $socket;
-    private bool $connected;
-
-    public function __construct(string $unixSock, private float $timeout)
+    public static function exchange(string $path, string $packet, Deadline $delivery, Deadline $call): Response
     {
-        $this->socket = new Socket(AF_UNIX, SOCK_STREAM, 0);
-        $this->connected = $this->socket->connect($unixSock, 0, $timeout);
-    }
+        $socket = new Socket(AF_UNIX, SOCK_STREAM, 0);
+        try {
+            $remaining = $delivery->remaining();
+            if ($remaining <= 0 || !$socket->connect($path, 0, $remaining)) {
+                return self::failure($socket, $call, 'connect', $delivery);
+            }
 
-    public function __destruct()
-    {
-        $this->close();
-    }
+            $remaining = $delivery->remaining();
+            if ($remaining <= 0 || $socket->sendAll($packet, $remaining) !== strlen($packet)) {
+                return self::failure($socket, $call, 'send request', $delivery);
+            }
 
-    public function isConnected(): bool
-    {
-        return $this->connected;
-    }
-
-    public function close(): void
-    {
-        if ($this->connected) {
-            $this->connected = false;
-            $this->socket->close();
-        }
-    }
-
-    public function send(string $rawData, float $timeout = 0): int|false
-    {
-        if (!$this->connected) {
-            return false;
-        }
-        return $this->socket->sendAll($rawData, $timeout ?: $this->timeout);
-    }
-
-    public function recv(float|Deadline $timeout = 0.1): string|false
-    {
-        if (!$this->connected) {
-            return false;
+            $body = PacketReader::readResponse($socket, $call);
+            if ($body === false) {
+                return self::failure($socket, $call, 'receive response');
+            }
+        } finally {
+            $socket->close();
         }
 
-        $deadline = $timeout instanceof Deadline ? $timeout : Deadline::after($timeout ?: $this->timeout);
-        return PacketReader::read($this->socket, $deadline);
+        if ($call->isExpired()) {
+            return Response::timeout();
+        }
+        $response = Protocol::decodeResponse($body);
+        return $call->isExpired() ? Response::timeout() : $response;
     }
 
-    public function getErrorCode(): int
+    private static function failure(Socket $socket, Deadline $call, string $operation, ?Deadline $delivery = null): Response
     {
-        return $this->socket->errCode;
+        $error = $socket->errCode;
+        $timedOut = defined('SOCKET_ETIMEDOUT') && $error === SOCKET_ETIMEDOUT;
+        if ($call->isExpired() || ($delivery === null && $timedOut)) {
+            return Response::timeout();
+        }
+        if ($delivery !== null && ($delivery->isExpired() || $timedOut)) {
+            return Response::transportError('Worker reservation expired before delivery');
+        }
+        return Response::transportError("Could not {$operation} (socket error {$error})");
     }
 }

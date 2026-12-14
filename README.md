@@ -33,7 +33,7 @@ composer require easyswoole/sync-invoker
 
 > **`limitWorkerLife()` 仅在 `2.2.5` 之后的版本中提供。**可用 `composer show easyswoole/sync-invoker` 查看项目中安装的版本。
 
-**从旧版升级。** `invoke()`、Driver 和 `Response` 的用法不变。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。升级时请完整重启服务，让所有进程使用带预约 ID 的新任务协议。
+**从旧版升级。** `invoke()`、Driver 和 `Response` 的用法不变。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。**升级时请完整重启服务。** 新版将预约 ID 移到了请求头，旧版和新版进程不能混用。
 
 业务代码通过 `$invoker->invoke()` 获取客户端。客户端直接使用挂载时创建的 `WorkerRegistry` 预约 worker。单独启动的进程仅凭 Socket 路径无法预约 worker。
 
@@ -165,7 +165,7 @@ curl -sS http://127.0.0.1:9501/limit
 
 ## 调用流程
 
-`attachServer()` 在创建子进程前为每个同步 worker 分配一个共享的状态槽和独立的 Socket 路径。worker 完成初始化、开始监听后，才会标记自己空闲。
+`attachServer()` 在创建子进程前为每个同步 worker 分配一个 `WorkerSlot` 和独立的 Socket 路径。每个 `WorkerSlot` 用共享原子变量保存该进程的 PID、预约状态和执行超时记录。worker 完成初始化、开始监听后，才会标记自己空闲。
 
 客户端从随机位置开始查找空闲 worker。它使用原子比较并交换（CAS）把空闲状态改为带截止时间的预约 ID。即使多个客户端同时看到同一个空闲 worker，也只有一个能预约成功。
 
@@ -177,10 +177,13 @@ flowchart TD
     C -->|否| D["当前协程等待最多 50ms"]
     D --> B
     C -->|是| E["编码请求，连接该 worker 并发送任务"]
-    E --> F{"worker 收到完整请求，预约匹配且未过期？"}
+    E --> F{"请求头中的预约 ID 匹配且未过期？"}
     F -->|否| G["关闭连接，跳过任务"]
-    F -->|是| H["检查任务截止时间，执行 Driver"]
-    H --> I["尝试返回响应，关闭连接"]
+    F -->|是| H["标记忙碌，在投递截止前读完包体"]
+    H --> Q{"解码后任务仍有效？"}
+    Q -->|否| G
+    Q -->|是| R["执行 Driver"]
+    R --> I["尝试返回响应，关闭连接"]
     I --> J["恢复空闲或退出回收"]
 ```
 
@@ -188,9 +191,11 @@ flowchart TD
 
 1. A 和 B 分别占用一个 worker。A 需要 10 秒，B 需要 0.1 秒。此时 C 在调用方等待，还没有建立连接。
 2. B 先完成。C 下次尝试时就有机会预约刚空闲的 worker，无需等待 A 完成。如果 C 等待期间已经超时，客户端直接返回 `Timeout`，没有任务发给 worker。
-3. 客户端每次预约失败后等待 50ms，剩余预算更短时只等到调用截止时间。多个等待者会重新竞争，**不保证先到先执行**。
+3. 客户端每次预约失败后最多等待 50ms。剩余时间不足 1ms 时，无法再启动协程定时器，直接返回超时。多个等待者会重新竞争，**不保证先到先执行**。
 
-**预约最多有效 500ms**，也不会晚于本次调用的 `expireTime`。这段时间包括请求编码、连接、发送和 worker 收包解码。worker 用预约 ID 原子确认接单，迟到的旧请求不能占用或释放下一笔预约。接单后，500ms 限制就结束了，业务执行仍使用调用的总时间预算。
+**投递最多用 500ms**，也不能超过本次调用的 `expireTime`。从预约成功开始，请求编码、连接、发送和 worker 收包共用这个截止时间。收到完整的 12 字节请求头后，worker 先用预约 ID 原子确认接单，再读取包体。旧请求无法接管或释放新的预约。
+
+接单后，worker 保持忙碌直到本次处理结束。包体没有按时收齐，worker 就关闭连接并释放自己。包体按时收齐后，反序列化和业务执行使用本次调用的剩余总预算。即使反序列化超过 500ms，Watchdog 也不会把正在处理请求的 worker 标为空闲。
 
 **每个 worker 串行执行。** 即使 Driver 在协程中让出了执行权，该 worker 也会等当前任务处理结束，再接收下一条连接。等待中的任务保存在调用方，没有持久化队列。
 
@@ -206,6 +211,7 @@ flowchart TD
 | --- | --- | --- |
 | 还在等空闲 worker | 直接返回，未投递任务 | 同样返回，不会终止正在执行其他任务的 worker |
 | 已预约，worker 尚未确认接单 | 预约失效后跳过请求 | 只回收过期预约，不发强杀信号 |
+| 已接单，正在读包体或反序列化 | 读包受投递截止时间限制，解码后若已超时则跳过业务 | 同样处理，此时尚未登记强杀 |
 | 正在执行 Driver 或序列化结果 | 客户端停止等待，worker 继续执行 | 客户端停止等待，Watchdog 扫描到仍在执行的过期任务时终止该 worker |
 | 已经开始写回响应 | 回写失败时丢弃响应 | 登记已清除，不再强杀 |
 
@@ -219,14 +225,16 @@ flowchart TD
 sequenceDiagram
     participant C as 业务协程
     participant W as 同步 worker
-    participant R as 共享任务表
+    participant R as WorkerSlot
     participant D as Watchdog
     C->>R: 预约一个空闲 worker
     C->>W: 通过该 worker 的 Socket 投递 slow，预算 200ms
-    W->>R: 校验预约，登记执行序号和截止时间
+    W->>R: 读完请求头，确认预约并标记忙碌
+    Note over W: 收齐包体，解码，检查任务时间
+    W->>R: 登记执行序号和截止时间
     Note over W: 执行 slow
     Note over C: 约 200ms 后返回 Timeout，关闭连接
-    D->>R: 扫描过期任务，核对 worker 编号和执行序号
+    D->>R: 扫描过期任务，核对当前进程和执行序号
     alt 仍在执行同一任务，标记成功
         R-->>D: 返回该 worker 的 PID
         D->>W: 发送 SIGKILL
@@ -298,7 +306,7 @@ protected function onException(\Throwable $throwable): void
 
 ## 配置参考
 
-在 `attachServer()` 前完成配置，并且只挂载一次。挂载时会确定进程数量、共享任务表大小和 Socket 路径。修改配置后重启服务使其生效。
+在 `attachServer()` 前完成配置，并且只挂载一次。没有设置 Driver 时，挂载会抛出 `LogicException`。挂载时会确定进程数量和各 worker 的 Socket 路径。修改配置后重启服务使其生效。
 
 | 配置方法 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -350,7 +358,7 @@ $workers = $invoker->workerInfo();
 
 库不提供额外的包大小上限配置。请求和响应都用 4 字节无符号整数记录包体长度，最大可表示 4 GiB 减 1 字节。实际传输还受 PHP 内存和调用预算限制。
 
-worker 读完包体后才校验预约和 `expireTime`。收包时连续 1 秒没有收到新数据，它会关闭连接。即使总预算很长，若请求编码、传输和解码耗时超过 500ms 的预约上限，worker 也会跳过该任务，客户端通常收到 `TransportError`。大参数建议改为传递 ID 或文件路径。
+请求头由 4 字节包体长度和 8 字节预约 ID 组成，响应头只有 4 字节包体长度。即使总预算很长，请求也需要在预约后的 500ms 内传完。投递超时且总预算尚未用完时，客户端通常收到 `TransportError`。大参数建议改为传递 ID 或文件路径。
 
 ## 源码与测试
 
@@ -362,8 +370,8 @@ worker 读完包体后才校验预约和 `expireTime`。收包时连续 1 秒没
 | 客户端调用与超时 | [Client](src/Client/Client.php)、[Deadline](src/Support/Deadline.php) |
 | 消息编码与传输 | [Protocol](src/Protocol/Protocol.php)、[UnixClient](src/Transport/UnixClient.php)、[PacketReader](src/Transport/PacketReader.php) |
 | 执行与回复 | [Worker](src/Process/Worker.php)、[AbstractDriver](src/Driver/AbstractDriver.php) |
-| 预约与回收 | [WorkerSlot](src/Process/WorkerSlot.php) |
-| 任务登记与超时强杀 | [WorkerRegistry](src/Process/WorkerRegistry.php)、[Watchdog](src/Process/Watchdog.php) |
+| 进程池与空闲选择 | [WorkerRegistry](src/Process/WorkerRegistry.php) |
+| 预约、执行状态和超时监管 | [WorkerSlot](src/Process/WorkerSlot.php)、[Watchdog](src/Process/Watchdog.php) |
 
 在本仓库根目录运行测试。串行执行和排队过期见 [WorkerQueueTest](tests/Integration/WorkerQueueTest.php)，多进程接单、进程回收和 Watchdog 超时处理见 [WorkerLifeTest](tests/Integration/WorkerLifeTest.php)。
 

@@ -2,23 +2,23 @@
 
 namespace EasySwoole\SyncInvoker\Tests\Integration;
 
-use EasySwoole\Component\Process\Socket\UnixProcessConfig;
-use EasySwoole\SyncInvoker\Driver\AbstractDriver;
 use EasySwoole\SyncInvoker\Client\Client;
-use EasySwoole\SyncInvoker\Protocol\Command;
-use EasySwoole\SyncInvoker\Config;
-use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Client\Response;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
-use EasySwoole\SyncInvoker\Transport\UnixClient;
+use EasySwoole\SyncInvoker\Config;
+use EasySwoole\SyncInvoker\Driver\AbstractDriver;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
+use EasySwoole\SyncInvoker\Protocol\Command;
+use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
+use EasySwoole\SyncInvoker\Transport\PacketReader;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
+use Swoole\Coroutine\Socket;
 
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
@@ -40,6 +40,16 @@ final class WorkerQueueTest extends TestCase
             self::assertSame(['hold started', 'hold finished', 'second'], $driver->events);
             self::assertTrue($registry->slot(0)->isIdle());
         });
+    }
+
+    public function testBusyWorkerWithSubMillisecondBudgetDoesNotStartATimer(): void
+    {
+        $registry = new WorkerRegistry(['offline.sock']);
+        $response = null;
+        Coroutine\run(static function () use ($registry, &$response): void {
+            $response = (new Client($registry, 0.0009))->record('expired');
+        });
+        self::assertSame(ResponseStatus::Timeout, $response->status);
     }
 
     public function testWorkerSkipsRequestThatExpiredInQueue(): void
@@ -104,9 +114,8 @@ final class WorkerQueueTest extends TestCase
     public function testConnectFailureImmediatelyReleasesTheReservation(): void
     {
         $path = '/tmp/si-' . bin2hex(random_bytes(6)) . '.sock';
-        $table = WorkerRegistry::createTable();
-        $registry = new WorkerRegistry($table, [$path]);
-        $registry->register(0, getmypid());
+        $registry = new WorkerRegistry([$path]);
+        $registry->slot(0)->register(getmypid());
         $client = new Client($registry, 1.0);
         $reply = null;
         Coroutine\run(static function () use ($client, &$reply): void {
@@ -142,15 +151,31 @@ final class WorkerQueueTest extends TestCase
             $slot = $registry->slot(0);
             $deadline = Deadline::after(3.0);
             $old = $slot->reserve($deadline);
-            $registry->reclaimReservations(PHP_INT_MAX);
+            $slot->reclaim(PHP_INT_MAX);
             $next = $slot->reserve($deadline);
             self::assertNotNull($next);
             $late = $this->enqueueRecord($slot->socketPath, $deadline->expireTime, 'late', $old);
-            self::assertFalse($late->recv(1.0));
+            self::assertFalse(PacketReader::readResponse($late, Deadline::after(1.0)));
             self::assertFalse($slot->isIdle());
             $valid = $this->enqueueRecord($slot->socketPath, $deadline->expireTime, 'valid', $next);
-            self::assertSame('valid', Protocol::decodeResponse($valid->recv(1.0))->result);
+            self::assertSame('valid', Protocol::decodeResponse(PacketReader::readResponse($valid, Deadline::after(1.0)))->result);
             self::assertSame(['valid'], $driver->events);
+        });
+    }
+
+    public function testWrongReservationIsRejectedBeforeDeserializingArguments(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry): void {
+            $slot = $registry->slot(0);
+            $deadline = Deadline::after(2.0);
+            $token = $slot->reserve($deadline);
+            $command = new Command('record', [new DecodeProbe()], $deadline->expireTime);
+            $packet = Protocol::encodeRequest($command, $token + 1);
+            $socket = $this->connect($slot->socketPath);
+            self::assertSame(strlen($packet), $socket->sendAll($packet, 1));
+            self::assertFalse(PacketReader::readResponse($socket, $deadline));
+            self::assertFalse(DecodeProbe::$decoded);
+            self::assertTrue($slot->cancel($token));
         });
     }
 
@@ -160,21 +185,43 @@ final class WorkerQueueTest extends TestCase
             $slot = $registry->slot(0);
             $token = $slot->reserve(Deadline::after(1.0));
             $expired = $this->enqueueRecord($slot->socketPath, 1.0, 'expired', $token);
-            self::assertFalse($expired->recv(1.0));
+            self::assertFalse(PacketReader::readResponse($expired, Deadline::after(1.0)));
             self::assertTrue($slot->isIdle());
             self::assertSame([], $driver->events);
         });
     }
 
-    public function testStalledPacketIsClosedAndWorkerCanAcceptNextRequest(): void
+    public function testStalledBodyIsBusyUntilTheOriginalDeliveryDeadline(): void
     {
         $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
-            $stalled = new UnixClient($registry->slot(0)->socketPath, 2.0);
-            self::assertSame(5, $stalled->send(pack('N', 100) . 'x'));
-            self::assertFalse($stalled->recv(2.0));
-            $probe = new Client($registry, timeout: 3.0);
-            self::assertSame('next', $probe->record('next')->result);
+            $slot = $registry->slot(0);
+            $token = $slot->reserve(Deadline::after(3));
+            $stalled = $this->connect($slot->socketPath);
+            $partial = pack('NJ', 100, $token) . 'x';
+            self::assertSame(strlen($partial), $stalled->sendAll($partial, 1.0));
+            Coroutine::sleep(0.03);
+            $slot->reclaim(PHP_INT_MAX);
+            self::assertFalse($slot->isIdle());
+            self::assertFalse($slot->cancel($token));
+            self::assertSame('next', (new Client($registry, 2.0))->record('next')->result);
             self::assertSame(['next'], $driver->events);
+            self::assertFalse(PacketReader::readResponse($stalled, Deadline::after(0.1)));
+        });
+    }
+
+    public function testSlowDecodeKeepsWorkerBusyPastReservationExpiry(): void
+    {
+        $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
+            $client = new Client($registry, 3);
+            $reply = new Channel(1);
+            Coroutine::create(static fn () => $reply->push($client->record('first', new SlowDecode())));
+            Coroutine::sleep(0.55);
+            $slot = $registry->slot(0);
+            $slot->reclaim(hrtime(true));
+            self::assertFalse($slot->isIdle());
+            self::assertSame('next', $client->record('next')->result);
+            self::assertSame('first', $reply->pop(1)->result);
+            self::assertSame(['first', 'next'], $driver->events);
         });
     }
 
@@ -203,11 +250,11 @@ final class WorkerQueueTest extends TestCase
             }
 
             // Leave a registration behind to exercise the worker's shutdown path.
-            self::assertGreaterThan(0, $tasks->start(0, Deadline::after(1.0)));
+            self::assertGreaterThan(0, $tasks->slot(0)->startTask(Deadline::after(1.0)));
         });
 
-        $next = $registry->start(0, Deadline::after(1.0));
-        self::assertTrue($registry->finish(0, $next));
+        $next = $registry->slot(0)->startTask(Deadline::after(1.0));
+        self::assertTrue($registry->slot(0)->finishTask($next));
     }
 
     private function withWorker(callable $test): void
@@ -221,25 +268,16 @@ final class WorkerQueueTest extends TestCase
                 $driver = new QueueDriver();
                 $config = new Config();
                 $config->setDriver($driver);
-                $table = WorkerRegistry::createTable();
-
-                $tasks = new WorkerRegistry($table, [$path]);
-                $processConfig = new UnixProcessConfig();
-                $processConfig->setSocketFile($path);
-                $processConfig->setAsyncCallback(false);
-                $worker = new class($processConfig) extends Worker {
+                $tasks = new WorkerRegistry([$path]);
+                $worker = new class($config, 0, $tasks->slot(0)) extends Worker {
                     public function stop(): void
                     {
                         $this->onShutDown();
                     }
                 };
-                Coroutine::create(static function () use ($worker, $config, $tasks, &$failure): void {
+                Coroutine::create(static function () use ($worker, &$failure): void {
                     try {
-                        $worker->run([
-                            'config' => $config,
-                            'workerIndex' => 0,
-                            'registry' => $tasks,
-                        ]);
+                        $worker->run($worker->getArg());
                     } catch (\Throwable $throwable) {
                         $failure = $throwable;
                     }
@@ -247,11 +285,11 @@ final class WorkerQueueTest extends TestCase
 
                 try {
                     $deadline = hrtime(true) / 1e9 + 2.0;
-                    while ($failure === null && !$table->exists('0') && hrtime(true) / 1e9 < $deadline) {
+                    while ($failure === null && !$tasks->slot(0)->isIdle() && hrtime(true) / 1e9 < $deadline) {
                         Coroutine::sleep(0.001);
                     }
                     if ($failure === null) {
-                        self::assertSame(getmypid(), $table->get('0', 'pId'));
+                        self::assertSame(getmypid(), $tasks->slot(0)->pid());
                         self::assertFileExists($path);
                         $test($tasks, $driver);
                     }
@@ -282,18 +320,37 @@ final class WorkerQueueTest extends TestCase
         return $reply;
     }
 
-    private function enqueueRecord(string $path, float $expireTime, string $value, int $token): UnixClient
+    private function connect(string $path): Socket
     {
-        $command = new Command();
-        $command->setAction('record');
-        $command->setReservationId($token);
-        $command->setArg([$value]);
-        $command->setExpireTime($expireTime);
+        $socket = new Socket(AF_UNIX, SOCK_STREAM, 0);
+        self::assertTrue($socket->connect($path, 0, 1.0));
+        return $socket;
+    }
 
-        $client = new UnixClient($path, 2.0);
-        $packet = Protocol::pack(serialize($command));
-        self::assertSame(strlen($packet), $client->send($packet, 2.0));
+    private function enqueueRecord(string $path, float $expireTime, string $value, int $token): Socket
+    {
+        $client = $this->connect($path);
+        $packet = Protocol::encodeRequest(new Command('record', [$value], $expireTime), $token);
+        self::assertSame(strlen($packet), $client->sendAll($packet, 2.0));
         return $client;
+    }
+}
+
+final class DecodeProbe
+{
+    public static bool $decoded = false;
+
+    public function __unserialize(array $data): void
+    {
+        self::$decoded = true;
+    }
+}
+
+final class SlowDecode
+{
+    public function __unserialize(array $data): void
+    {
+        Coroutine::sleep(0.8);
     }
 }
 

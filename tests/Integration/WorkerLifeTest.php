@@ -6,11 +6,11 @@ use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
-use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Process\Watchdog;
+use EasySwoole\SyncInvoker\Process\Worker;
+use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
-use EasySwoole\SyncInvoker\SyncInvoker;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
@@ -20,7 +20,6 @@ use Swoole\Atomic\Long;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Swoole\Process;
-use Swoole\Table;
 
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
@@ -28,12 +27,11 @@ final class WorkerLifeTest extends TestCase
 {
     private string $directory;
     private string $path;
-    private Table $table;
     private WorkerRegistry $registry;
     private BlockingDriver $driver;
     private int $workerPid;
     private Watchdog $watchdog;
-    private SyncInvoker $invoker;
+    private Config $config;
     /** @var array<int, true> */
     private array $children = [];
 
@@ -53,19 +51,19 @@ final class WorkerLifeTest extends TestCase
         ]);
         $this->driver = new BlockingDriver();
         $config->setDriver($this->driver);
-        $this->invoker = new SyncInvoker($config);
-        [$worker] = $this->invoker->__generateWorkerProcess();
-        $this->path = $worker->getConfig()->getSocketFile();
-        $this->table = $worker->getArg()['workerTable'];
-        $this->registry = $worker->getArg()['registry'];
+        $this->config = $config;
+        $this->registry = WorkerRegistry::fromConfig($config);
+        $slot = $this->registry->slot(0);
+        $worker = new Worker($config, 0, $slot);
+        $this->path = $slot->socketPath;
         $this->watchdog = new Watchdog($config, $this->registry);
 
         $this->workerPid = $this->startChild($worker->getProcess());
         $deadline = hrtime(true) + 2_000_000_000;
-        while (!$this->table->exists('0') && hrtime(true) < $deadline) {
+        while (!$slot->isIdle() && hrtime(true) < $deadline) {
             usleep(1000);
         }
-        self::assertSame($this->workerPid, $this->table->get('0', 'pId'));
+        self::assertSame($this->workerPid, $slot->pid());
         self::assertFileExists($this->path);
     }
 
@@ -116,22 +114,21 @@ final class WorkerLifeTest extends TestCase
     /** @return resource A fully sent request whose response has not yet been read. */
     private function enqueue(string $action, float $timeout = 3.0, bool $limited = false)
     {
-        $command = new Command();
-        $command->setAction($action);
-        $command->setReservationId($this->registry->slot(0)->reserve(Deadline::after($timeout)));
-        $command->setExpireTime(hrtime(true) / 1e9 + $timeout);
-        $command->setLimitWorkerLife($limited);
+        $deadline = Deadline::after($timeout);
+        $token = $this->registry->slot(0)->reserve($deadline);
+        self::assertNotNull($token);
+        $command = new Command($action, [], $deadline->expireTime, $limited);
         $stream = stream_socket_client('unix://' . $this->path, $errno, $error, 1);
         self::assertIsResource($stream);
         stream_set_timeout($stream, 3);
-        $packet = Protocol::encode($command);
+        $packet = Protocol::encodeRequest($command, $token);
         self::assertSame(strlen($packet), fwrite($stream, $packet));
         return $stream;
     }
 
     private function responsePid($stream): int
     {
-        $reply = Protocol::decodeResponse(stream_get_contents($stream));
+        $reply = Protocol::decodeResponse(substr(stream_get_contents($stream), Protocol::RESPONSE_HEADER_SIZE));
         fclose($stream);
         self::assertSame(ResponseStatus::Ok, $reply->status, $reply->msg);
         return $reply->result;
@@ -181,10 +178,10 @@ final class WorkerLifeTest extends TestCase
         $first = $this->enqueue('hold');
         $this->waitForBlockedWorker();
         $queued = $this->startWaitingCaller();
-        $second = $this->invoker->__generateWorkerProcess()[1];
+        $second = new Worker($this->config, 1, $this->registry->slot(1));
         $pid = $this->startChild($second->getProcess());
         $this->assertHandledBy($pid, $queued);
-        $rows = array_column($this->invoker->workerInfo(), 'isAvailable', 'pId');
+        $rows = array_column($this->registry->workerInfo(), 'isAvailable', 'pId');
         self::assertSame(0, $rows[$this->workerPid]);
         $this->driver->release->set(1);
         self::assertSame($this->workerPid, $this->responsePid($first));
@@ -222,10 +219,30 @@ final class WorkerLifeTest extends TestCase
             fclose($first);
         }
 
-        $replacement = $this->invoker->__generateWorkerProcess()[0];
+        $replacement = new Worker($this->config, 0, $this->registry->slot(0));
         $newPid = $this->startChild($replacement->getProcess());
         self::assertNotSame($this->workerPid, $newPid);
         $this->assertHandledBy($newPid, $queued);
+    }
+
+    public function testPartialHeaderCannotHoldWorkerPastReservationAndExpireNextCall(): void
+    {
+        $this->startServer();
+        $this->startChild($this->watchdog->getProcess());
+        $slot = $this->registry->slot(0);
+        $token = $slot->reserve(Deadline::after(2.0));
+        self::assertNotNull($token);
+        // A stalls after sending only five header bytes, late in its reservation.
+        usleep(300000);
+        $a = stream_socket_client('unix://' . $this->path, $errno, $error, 1);
+        self::assertIsResource($a);
+        self::assertSame(5, fwrite($a, substr(pack('NJ', 100, $token), 0, 5)));
+        $b = $this->startWaitingCaller();
+        $this->assertHandledBy($this->workerPid, $b);
+        stream_set_timeout($a, 1);
+        self::assertSame('', fread($a, 1));
+        self::assertTrue(feof($a));
+        fclose($a);
     }
 
     public function testWatchdogReclaimsReservationAfterCallerDiesBeforeConnecting(): void
@@ -243,7 +260,7 @@ final class WorkerLifeTest extends TestCase
             usleep(1000);
         }
         self::assertFalse($slot->isIdle());
-        self::assertSame(0, $this->invoker->workerInfo()[0]['isAvailable']);
+        self::assertSame(0, $this->registry->workerInfo()[0]['isAvailable']);
         self::assertTrue(Process::kill($pid, SIGKILL));
         $this->assertExit($pid);
         $reply = null;
@@ -265,9 +282,9 @@ final class WorkerLifeTest extends TestCase
         $this->waitForBlockedWorker();
         self::assertTrue(Process::kill($pid, SIGKILL));
         $this->assertExit($pid);
-        self::assertFalse($this->registry->isTerminating(0));
+        self::assertFalse($this->registry->slot(0)->isTerminating());
         $this->assertExit($this->workerPid);
-        self::assertTrue($this->registry->isTerminating(0));
+        self::assertTrue($this->registry->slot(0)->isTerminating());
     }
 
     public function testClientOnlyDisconnectsAndReplacementWatchdogRetriesInterruptedClaim(): void
@@ -281,10 +298,11 @@ final class WorkerLifeTest extends TestCase
         });
         self::assertSame(ResponseStatus::Timeout, $reply->status);
         self::assertSame(1, $this->driver->started->get());
-        $expired = iterator_to_array($this->registry->expired(hrtime(true)));
-        self::assertArrayHasKey(0, $expired);
-        self::assertSame($this->workerPid, $this->registry->claimTimeout(0, $expired[0]));
-        self::assertTrue($this->registry->isTerminating(0));
+        $slot = $this->registry->slot(0);
+        $expired = $slot->expiredTask(hrtime(true));
+        self::assertNotNull($expired);
+        self::assertSame($this->workerPid, $slot->claimTimeout($expired));
+        self::assertTrue($this->registry->slot(0)->isTerminating());
 
         // The old watchdog claimed the task but did not send its signal.
         $this->startChild($this->watchdog->getProcess());

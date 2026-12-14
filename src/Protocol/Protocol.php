@@ -3,69 +3,82 @@
 namespace EasySwoole\SyncInvoker\Protocol;
 
 use EasySwoole\SyncInvoker\Client\Response;
-use EasySwoole\SyncInvoker\Client\ResponseStatus;
 
-class Protocol
+final class Protocol
 {
-    public const HEADER_SIZE = 4;
+    public const REQUEST_HEADER_SIZE = 12;
+    public const RESPONSE_HEADER_SIZE = 4;
     // Single-byte control replies cannot collide with serialized PHP values.
     public const INVALID_REQUEST = 'D';
     public const INVALID_RESPONSE = 'E';
 
-    public static function pack(string $data): string
+    public static function encodeRequest(Command $command, int $token): string
     {
-        $length = strlen($data);
+        $body = serialize($command);
+        return pack('NJ', self::length($body), $token) . $body;
+    }
+
+    /** @return array{length: int, token: int} */
+    public static function requestHeader(string $header): array
+    {
+        return unpack('Nlength/Jtoken', $header);
+    }
+
+    private static function length(string $body): int
+    {
+        $length = strlen($body);
         if ($length > 0xffffffff) {
             throw new \LengthException('Packet body exceeds the 32-bit protocol length');
         }
-        return pack('N', $length) . $data;
+        return $length;
     }
 
-    public static function packDataLength(string $head): int
-    {
-        return unpack('N', $head)[1];
-    }
-
-    public static function unpack(string $data): string
-    {
-        return substr($data, self::HEADER_SIZE);
-    }
-
-    public static function encode(mixed $value): string
-    {
-        return self::pack(serialize($value));
-    }
-
-    public static function decodeCommand(string $packet): ?Command
+    public static function decodeCommand(string $body, int $token): ?Command
     {
         try {
-            $command = @unserialize(self::unpack($packet));
+            $command = @unserialize($body);
         } catch (\Throwable) {
             return null;
         }
-        return $command instanceof Command ? $command : null;
+        if (!$command instanceof Command) {
+            return null;
+        }
+        $command->setReservationId($token);
+        return $command;
     }
 
-    public static function decodeResponse(string $packet): Response
+    public static function pack(string $body): string
     {
-        $payload = self::unpack($packet);
-        $error = match ($payload) {
+        return pack('N', self::length($body)) . $body;
+    }
+
+    public static function encodeResponse(mixed $result): string
+    {
+        try {
+            return self::pack(serialize($result));
+        } catch (\Throwable) {
+            return self::pack(self::INVALID_RESPONSE);
+        }
+    }
+
+    public static function decodeResponse(string $body): Response
+    {
+        $error = match ($body) {
             self::INVALID_REQUEST => 'Worker could not decode request',
             self::INVALID_RESPONSE => 'Worker could not encode response',
             default => null,
         };
         if ($error !== null) {
-            return new Response(ResponseStatus::TransportError, msg: $error);
+            return Response::transportError($error);
         }
-
         try {
-            $result = @unserialize($payload);
+            $result = @unserialize($body);
         } catch (\Throwable) {
-            return new Response(ResponseStatus::TransportError, msg: 'Could not decode worker response');
+            return Response::transportError('Could not decode worker response');
         }
-        if ($result === false && $payload !== 'b:0;') {
-            return new Response(ResponseStatus::TransportError, msg: 'Invalid worker response');
+        if ($result === false && $body !== 'b:0;') {
+            return Response::transportError('Invalid worker response');
         }
-        return new Response(ResponseStatus::Ok, $result);
+        return Response::ok($result);
     }
 }

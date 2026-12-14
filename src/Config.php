@@ -1,8 +1,6 @@
 <?php
 
-
 namespace EasySwoole\SyncInvoker;
-
 
 use EasySwoole\Spl\SplBean;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
@@ -78,17 +76,11 @@ class Config extends SplBean
         $this->driver = $driver;
     }
 
-    /**
-     * @return string
-     */
     public function getServerName(): string
     {
         return $this->serverName;
     }
 
-    /**
-     * @param string $serverName
-     */
     public function setServerName(string $serverName): void
     {
         if (!preg_match('/\A[A-Za-z0-9]+\z/', $serverName)) {
@@ -99,36 +91,28 @@ class Config extends SplBean
 
     public function restore(array $data = []): static
     {
-        if (array_key_exists('serverName', $data)) {
-            $this->setServerName($data['serverName']);
-            unset($data['serverName']);
-        }
-        if (array_key_exists('workerNum', $data)) {
-            $this->setWorkerNum($data['workerNum']);
-            unset($data['workerNum']);
-        }
-        if (array_key_exists('maxExecuteNum', $data)) {
-            $this->setMaxExecuteNum($data['maxExecuteNum']);
-            unset($data['maxExecuteNum']);
-        }
-        if (array_key_exists('watchdogInterval', $data)) {
-            $this->setWatchdogInterval($data['watchdogInterval']);
-            unset($data['watchdogInterval']);
+        foreach (['serverName', 'workerNum', 'maxExecuteNum', 'watchdogInterval'] as $key) {
+            if (array_key_exists($key, $data)) {
+                $setter = 'set' . ucfirst($key);
+                $this->{$setter}($data[$key]);
+                unset($data[$key]);
+            }
         }
         return parent::restore($data);
     }
 
-    /**
-     * @return callable|null
-     */
+    public function validate(): void
+    {
+        if (!isset($this->driver)) {
+            throw new \LogicException('Configure a Driver with setDriver() before attachServer()');
+        }
+    }
+
     public function getOnWorkerStart(): ?callable
     {
         return $this->onWorkerStart;
     }
 
-    /**
-     * @param callable|null $onWorkerStart
-     */
     public function setOnWorkerStart(?callable $onWorkerStart): void
     {
         $this->onWorkerStart = $onWorkerStart;
@@ -136,7 +120,7 @@ class Config extends SplBean
 
     protected function initialize(): void
     {
-        if(empty($this->tempDir)){
+        if (empty($this->tempDir)) {
             $this->tempDir = sys_get_temp_dir();
         }
     }

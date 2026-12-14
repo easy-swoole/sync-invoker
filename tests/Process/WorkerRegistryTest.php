@@ -5,19 +5,29 @@ namespace EasySwoole\SyncInvoker\Tests\Process;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\TestCase;
-use Swoole\Table;
 
 final class WorkerRegistryTest extends TestCase
 {
-    private Table $table;
     private WorkerRegistry $registry;
 
     protected function setUp(): void
     {
-        $this->table = WorkerRegistry::createTable();
-        $this->registry = new WorkerRegistry($this->table, ['one.sock', 'two.sock']);
-        $this->registry->register(0, getmypid() + 1);
-        $this->registry->register(1, getmypid() + 2);
+        $this->registry = new WorkerRegistry(['one.sock', 'two.sock']);
+        $this->registry->slot(0)->register(getmypid() + 1);
+        $this->registry->slot(1)->register(getmypid() + 2);
+    }
+
+    public function testAcquireSkipsReservedAndOfflineSlots(): void
+    {
+        $deadline = Deadline::after(3);
+        [$first, $second] = $this->registry->slots();
+        $first->unregister();
+        [$selected, $token] = $this->registry->tryAcquire($deadline);
+        self::assertSame($second, $selected);
+        self::assertNull($this->registry->tryAcquire($deadline));
+        self::assertSame([['isAvailable' => 0, 'pId' => getmypid() + 2]], $this->registry->workerInfo());
+        self::assertTrue($second->cancel($token));
+        self::assertSame([['isAvailable' => 1, 'pId' => getmypid() + 2]], $this->registry->workerInfo());
     }
 
     public function testSocketPathAndReservationBelongToTheSameSlot(): void
@@ -33,65 +43,71 @@ final class WorkerRegistryTest extends TestCase
     public function testEveryWorkerCanRegisterAtCapacity(): void
     {
         $paths = array_map(static fn (int $i) => "worker-{$i}.sock", range(0, WorkerRegistry::CAPACITY - 1));
-        $registry = new WorkerRegistry($this->table, $paths);
+        $registry = new WorkerRegistry($paths);
         for ($id = 0; $id < WorkerRegistry::CAPACITY; ++$id) {
-            $registry->register($id, 1000 + $id);
+            $registry->slot($id)->register(1000 + $id);
         }
-        self::assertSame(WorkerRegistry::CAPACITY, $this->table->count());
-        self::assertSame(1255, $this->table->get('255', 'pId'));
+        self::assertCount(WorkerRegistry::CAPACITY, $registry->workerInfo());
+        self::assertSame(1255, $registry->slot(255)->pid());
     }
 
-    public function testScanRespectsIndependentDeadlinesAndWorkerLocalSequences(): void
+    public function testIndependentDeadlinesAndWorkerLocalSequences(): void
     {
-        $first = $this->registry->start(0, new Deadline(2.0));
-        $second = $this->registry->start(1, new Deadline(3.0));
+        [$a, $b] = $this->registry->slots();
+        $first = $a->startTask(new Deadline(2.0));
+        $second = $b->startTask(new Deadline(3.0));
         self::assertSame(1, $first);
         self::assertSame(1, $second);
-        self::assertSame([], iterator_to_array($this->registry->expired(1_999_999_999)));
-        self::assertSame([0 => $first], iterator_to_array($this->registry->expired(2_000_000_000)));
-        self::assertSame([0 => $first, 1 => $second], iterator_to_array($this->registry->expired(3_000_000_000)));
-        self::assertTrue($this->registry->finish(0, $first));
-        $this->registry->unregister(1);
-        self::assertSame([], iterator_to_array($this->registry->expired(PHP_INT_MAX)));
+        self::assertNull($a->expiredTask(1_999_999_999));
+        self::assertSame($first, $a->expiredTask(2_000_000_000));
+        self::assertNull($b->expiredTask(2_000_000_000));
+        self::assertSame($second, $b->expiredTask(3_000_000_000));
+        self::assertTrue($a->finishTask($first));
+        $b->unregister();
+        self::assertNull($a->expiredTask(PHP_INT_MAX));
+        self::assertNull($b->expiredTask(PHP_INT_MAX));
     }
 
     public function testCannotOverwriteAnActiveTask(): void
     {
-        $this->registry->start(0, Deadline::after(1.0));
+        $slot = $this->registry->slot(0);
+        $slot->startTask(Deadline::after(1.0));
         $this->expectException(\LogicException::class);
-        $this->registry->start(0, Deadline::after(1.0));
+        $slot->startTask(Deadline::after(1.0));
     }
 
     public function testLateClaimCannotTargetNextTaskOrReplacementProcess(): void
     {
-        $first = $this->registry->start(0, new Deadline(1.0));
-        self::assertTrue($this->registry->finish(0, $first));
-        $second = $this->registry->start(0, new Deadline(2.0));
-        self::assertNull($this->registry->claimTimeout(0, $first));
-        self::assertSame(getmypid() + 1, $this->registry->claimTimeout(0, $second));
-        self::assertFalse($this->registry->finish(0, $second));
-        self::assertTrue($this->registry->isTerminating(0));
+        $slot = $this->registry->slot(0);
+        $first = $slot->startTask(new Deadline(1.0));
+        self::assertTrue($slot->finishTask($first));
+        $second = $slot->startTask(new Deadline(2.0));
+        self::assertNull($slot->claimTimeout($first));
+        self::assertSame(getmypid() + 1, $slot->claimTimeout($second));
+        self::assertFalse($slot->finishTask($second));
+        self::assertTrue($slot->isTerminating());
 
-        $this->registry->unregister(0);
-        self::assertFalse($this->registry->isTerminating(0));
-        $this->registry->register(0, getmypid() + 3);
-        $third = $this->registry->start(0, new Deadline(3.0));
+        $slot->unregister();
+        self::assertFalse($slot->isTerminating());
+        $slot->register(getmypid() + 3);
+        $third = $slot->startTask(new Deadline(3.0));
         self::assertGreaterThan($second, $third);
-        self::assertNull($this->registry->claimTimeout(0, $second));
-        self::assertNull($this->registry->claimTimeout(0, $first));
-        self::assertTrue($this->registry->finish(0, $third));
+        self::assertNull($slot->claimTimeout($second));
+        self::assertNull($slot->claimTimeout($first));
+        self::assertTrue($slot->finishTask($third));
     }
 
     public function testFailedSignalOnlyReleasesItsOwnClaim(): void
     {
-        $first = $this->registry->start(0, new Deadline(1.0));
-        self::assertNotNull($this->registry->claimTimeout(0, $first));
-        $this->registry->cancelTermination(0, $first);
-        self::assertTrue($this->registry->finish(0, $first));
+        $slot = $this->registry->slot(0);
+        $first = $slot->startTask(new Deadline(1.0));
+        self::assertNotNull($slot->claimTimeout($first));
+        $slot->cancelTermination($first);
+        self::assertTrue($slot->finishTask($first));
 
-        $second = $this->registry->start(0, new Deadline(2.0));
-        self::assertNotNull($this->registry->claimTimeout(0, $second));
-        $this->registry->cancelTermination(0, $first);
-        self::assertTrue($this->registry->isTerminating(0));
+        $second = $slot->startTask(new Deadline(2.0));
+        self::assertNotNull($slot->claimTimeout($second));
+        $slot->cancelTermination($first);
+        self::assertTrue($slot->isTerminating());
     }
 }

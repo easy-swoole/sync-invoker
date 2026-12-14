@@ -3,6 +3,7 @@
 namespace EasySwoole\SyncInvoker\Process;
 
 use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
+use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
@@ -14,20 +15,25 @@ use Swoole\Process;
 
 class Worker extends AbstractUnixProcess
 {
-    private Config $config;
-    private WorkerRegistry $registry;
-    private int $workerIndex;
     private int $executed = 0;
     private bool $retiring = false;
-    private WorkerSlot $slot;
+
+    public function __construct(private Config $config, int $index, private WorkerSlot $slot)
+    {
+        $group = $config->getServerName() . '.SyncInvoker';
+        $process = new UnixProcessConfig();
+        $process->setSocketFile($slot->socketPath);
+        $process->setAsyncCallback(false);
+        $process->setProcessGroup($group);
+        $process->setProcessName("{$group}.Worker.{$index}");
+        $process->setArg(['workerIndex' => $index, 'config' => $config]);
+        parent::__construct($process);
+    }
 
     public function run(mixed $arg): void
     {
-        $this->config = $arg['config'];
-        $this->workerIndex = $arg['workerIndex'];
-        $this->registry = $arg['registry'];
-        $this->slot = $this->registry->slot($this->workerIndex);
-        $this->registry->unregister($this->workerIndex);
+        // A killed worker cannot clear its own state. Reset before publishing a new PID.
+        $this->slot->unregister();
         $onStart = $this->config->getOnWorkerStart();
         if ($onStart !== null) {
             $onStart($this);
@@ -36,7 +42,19 @@ class Worker extends AbstractUnixProcess
             return;
         }
 
-        $path = $this->getConfig()->getSocketFile();
+        try {
+            $this->listen($arg);
+        } finally {
+            $this->slot->unregister();
+            if ($this->retiring) {
+                Process::kill(getmypid(), SIGTERM);
+            }
+        }
+    }
+
+    private function listen(mixed $arg): void
+    {
+        $path = $this->slot->socketPath;
         if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
             throw new \RuntimeException("Refusing to replace non-socket file {$path}");
         }
@@ -49,7 +67,7 @@ class Worker extends AbstractUnixProcess
                     $mask = null;
                 }
                 if (!$this->isShutDown && isset($this->socketServer)) {
-                    $this->registry->register($this->workerIndex, getmypid());
+                    $this->slot->register(getmypid());
                 }
             });
             parent::run($arg);
@@ -57,19 +75,13 @@ class Worker extends AbstractUnixProcess
             if ($mask !== null) {
                 umask($mask);
             }
-            $this->registry->unregister($this->workerIndex);
-            if ($this->retiring) {
-                Process::kill(getmypid(), SIGTERM);
-            }
         }
     }
 
     protected function onShutDown(): void
     {
         $this->isShutDown = true;
-        if (isset($this->slot)) {
-            $this->slot->offline();
-        }
+        $this->slot->offline();
         if (isset($this->socketServer)) {
             parent::onShutDown();
         }
@@ -79,33 +91,18 @@ class Worker extends AbstractUnixProcess
     {
         $accepted = false;
         try {
-            $packet = PacketReader::read($socket);
-            if ($packet === false) {
+            $delivery = $this->slot->pendingDeadline();
+            if ($delivery === null) {
                 return;
             }
-            $command = Protocol::decodeCommand($packet);
-            unset($packet);
-            if ($command === null) {
-                $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), 1);
+            $header = PacketReader::readBytes($socket, Protocol::REQUEST_HEADER_SIZE, $delivery);
+            if ($header === false) {
                 return;
             }
-            $accepted = $this->slot->accept($command->getReservationId());
-            if (!$accepted) {
-                return;
-            }
-            $expireTime = $command->getExpireTime();
-            if ($expireTime === null || !is_finite($expireTime)) {
-                return;
-            }
-
-            $deadline = new Deadline($expireTime);
-            if ($deadline->isExpired()) {
-                return;
-            }
-            $reply = $this->execute($command, $deadline);
-            $remaining = $deadline->remaining();
-            if ($reply !== null && $remaining > 0) {
-                $socket->sendAll($reply, $remaining);
+            ['length' => $length, 'token' => $token] = Protocol::requestHeader($header);
+            $accepted = $this->slot->accept($token);
+            if ($accepted) {
+                $this->handleRequest($socket, $length, $token, $delivery);
             }
         } catch (\Throwable $failure) {
             // AbstractProcess rethrows unhandled errors. Never advertise a dying worker.
@@ -122,10 +119,36 @@ class Worker extends AbstractUnixProcess
         }
     }
 
+    private function handleRequest(Socket $socket, int $length, int $token, Deadline $delivery): void
+    {
+        $body = PacketReader::readBytes($socket, $length, $delivery);
+        if ($body === false || $delivery->isExpired()) {
+            return;
+        }
+
+        $command = Protocol::decodeCommand($body, $token);
+        unset($body);
+        $expires = $command?->getExpireTime();
+        if ($command === null || $expires === null || !is_finite($expires)) {
+            $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), 1);
+            return;
+        }
+
+        $deadline = new Deadline($expires);
+        if ($deadline->isExpired()) {
+            return;
+        }
+        $reply = $this->execute($command, $deadline);
+        $remaining = $deadline->remaining();
+        if ($reply !== null && $remaining > 0) {
+            $socket->sendAll($reply, $remaining);
+        }
+    }
+
     private function execute(Command $command, Deadline $deadline): ?string
     {
         $taskId = $command->shouldLimitWorkerLife()
-            ? $this->registry->start($this->workerIndex, $deadline)
+            ? $this->slot->startTask($deadline)
             : null;
 
         try {
@@ -139,16 +162,9 @@ class Worker extends AbstractUnixProcess
                 $this->retiring = true;
             }
             $result = $driver->__hook($command);
-            if ($deadline->isExpired()) {
-                return null;
-            }
-            try {
-                return Protocol::encode($result);
-            } catch (\Throwable) {
-                return Protocol::pack(Protocol::INVALID_RESPONSE);
-            }
+            return $deadline->isExpired() ? null : Protocol::encodeResponse($result);
         } finally {
-            if ($taskId !== null && !$this->registry->finish($this->workerIndex, $taskId)) {
+            if ($taskId !== null && !$this->slot->finishTask($taskId)) {
                 // A pending signal must never affect a subsequent call.
                 $this->retiring = true;
             }

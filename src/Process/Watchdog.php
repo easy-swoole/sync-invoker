@@ -24,7 +24,9 @@ final class Watchdog extends AbstractProcess
 
     protected function run(mixed $arg): void
     {
-        $this->registry->retryInterruptedClaims();
+        foreach ($this->registry->slots() as $slot) {
+            $slot->retryInterruptedClaim();
+        }
         if (!$this->addTick($this->interval, $this->scan(...))) {
             throw new \RuntimeException('Could not start the worker watchdog');
         }
@@ -33,9 +35,13 @@ final class Watchdog extends AbstractProcess
     private function scan(): void
     {
         $now = hrtime(true);
-        $this->registry->reclaimReservations($now);
-        foreach ($this->registry->expired($now) as $workerId => $taskId) {
-            $pid = $this->registry->claimTimeout($workerId, $taskId);
+        foreach ($this->registry->slots() as $slot) {
+            $slot->reclaim($now);
+            $taskId = $slot->expiredTask($now);
+            if ($taskId === null) {
+                continue;
+            }
+            $pid = $slot->claimTimeout($taskId);
             if ($pid === null) {
                 continue;
             }
@@ -45,7 +51,7 @@ final class Watchdog extends AbstractProcess
                 $sent = Process::kill($pid, SIGKILL);
             } finally {
                 if (!$sent) {
-                    $this->registry->cancelTermination($workerId, $taskId);
+                    $slot->cancelTermination($taskId);
                 }
             }
         }

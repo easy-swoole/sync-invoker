@@ -13,7 +13,7 @@ final class WorkerSlotTest extends TestCase
         $slot = new WorkerSlot('worker.sock');
         $deadline = Deadline::after(3);
         self::assertNull($slot->reserve($deadline));
-        $slot->ready();
+        $slot->register(getmypid());
         $id = $slot->reserve($deadline);
         self::assertNotNull($id);
         self::assertNull($slot->reserve($deadline));
@@ -29,7 +29,7 @@ final class WorkerSlotTest extends TestCase
     public function testLeaseExpiresAtEarlierOfDeliveryLimitAndCallDeadline(): void
     {
         $slot = new WorkerSlot('worker.sock');
-        $slot->ready();
+        $slot->register(getmypid());
         $now = hrtime(true);
         $token = $slot->reserve(Deadline::after(10.0));
         $expires = WorkerSlot::expiresAt($token);
@@ -47,13 +47,13 @@ final class WorkerSlotTest extends TestCase
     public function testSameDeadlineCannotReviveOldTokenAfterCancellationOrRestart(): void
     {
         $slot = new WorkerSlot('worker.sock');
-        $slot->ready();
+        $slot->register(getmypid());
         $deadline = Deadline::after(0.3);
         $first = $slot->reserve($deadline);
         self::assertTrue($slot->cancel($first));
         $second = $slot->reserve($deadline);
-        $slot->offline();
-        $slot->ready();
+        $slot->unregister();
+        $slot->register(getmypid());
         $third = $slot->reserve($deadline);
         self::assertNotSame($first, $second);
         self::assertNotSame($second, $third);
@@ -68,7 +68,7 @@ final class WorkerSlotTest extends TestCase
     public function testExpiredReservationIsRejectedBeforeWatchdogScan(): void
     {
         $slot = new WorkerSlot('worker.sock');
-        $slot->ready();
+        $slot->register(getmypid());
         $id = $slot->reserve(Deadline::after(0.02));
         usleep(30000);
         self::assertFalse($slot->accept($id));

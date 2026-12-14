@@ -2,12 +2,15 @@
 
 namespace EasySwoole\SyncInvoker\Tests;
 
+use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Config;
+use EasySwoole\SyncInvoker\Driver\AbstractDriver;
+use EasySwoole\SyncInvoker\Process\Worker;
+use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\SyncInvoker;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
-use ReflectionProperty;
-use Swoole\Table;
+use Swoole\Server;
 
 final class SyncInvokerTest extends TestCase
 {
@@ -19,52 +22,48 @@ final class SyncInvokerTest extends TestCase
         self::assertSame(15.0, $parameter->getDefaultValue());
     }
 
-    public function testWorkerTableIsCreatedDuringConstruction(): void
+    public function testMissingDriverFailsBeforeAnyProcessesAreAdded(): void
     {
-        $config = new Config();
-        $config->setWorkerNum(2);
-        $invoker = new SyncInvoker($config);
-
-        $property = new ReflectionProperty(SyncInvoker::class, 'workerTable');
-        $table = $property->getValue($invoker);
-
-        self::assertInstanceOf(Table::class, $table);
-        self::assertSame(0, $table->count());
+        $server = $this->createMock(Server::class);
+        $server->expects(self::never())->method('addProcess');
+        $invoker = new SyncInvoker();
+        self::assertSame([], $invoker->workerInfo());
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('setDriver');
+        $invoker->attachServer($server);
     }
 
-    public function testWorkerInfoReturnsProcessTableRows(): void
+    public function testAttachCreatesWorkersAndWatchdog(): void
     {
-        $invoker = new SyncInvoker();
-        $property = new ReflectionProperty(SyncInvoker::class, 'workerTable');
-        /** @var Table $table */
-        $table = $property->getValue($invoker);
-        $table->set('5', ['isAvailable' => 1, 'pId' => 12345]);
-        $table->set('9', ['isAvailable' => 0, 'pId' => 12346]);
-
-        self::assertSame([
-            0 => ['isAvailable' => 1, 'pId' => 12345],
-            1 => ['isAvailable' => 0, 'pId' => 12346],
-        ], $invoker->workerInfo());
+        $config = new Config(['workerNum' => 2]);
+        $config->setDriver(new class extends AbstractDriver {});
+        $invoker = new SyncInvoker($config);
+        $server = $this->createMock(Server::class);
+        $server->expects(self::exactly(3))->method('addProcess')->willReturn(0);
+        $invoker->attachServer($server);
+        self::assertSame([], $invoker->workerInfo());
+        self::assertInstanceOf(Client::class, $invoker->invoke());
     }
 
     public function testEveryWorkerGetsItsOwnSerialListenerEvenWithTheSameName(): void
     {
         $config = new Config(['serverName' => 'ServerA1', 'workerNum' => 2, 'tempDir' => '/tmp']);
-        [$first, $second] = (new SyncInvoker($config))->__generateWorkerProcess();
-        [$other] = (new SyncInvoker($config))->__generateWorkerProcess();
-        $path = $first->getConfig()->getSocketFile();
-        self::assertFalse($first->getConfig()->isAsyncCallback());
+        [$first, $second] = WorkerRegistry::fromConfig($config)->slots();
+        $other = WorkerRegistry::fromConfig($config)->slot(0);
+        $worker = new Worker($config, 0, $first);
+        $path = $worker->getConfig()->getSocketFile();
+        self::assertFalse($worker->getConfig()->isAsyncCallback());
         self::assertStringStartsWith('/tmp/SyncInvoker.ServerA1.', $path);
-        self::assertNotSame($path, $second->getConfig()->getSocketFile());
-        self::assertNotSame($path, $other->getConfig()->getSocketFile());
+        self::assertNotSame($path, $second->socketPath);
+        self::assertNotSame($path, $other->socketPath);
         self::assertFileDoesNotExist($path);
-        self::assertFalse($first->getArg()['registry']->slot(0)->isIdle());
+        self::assertFalse($first->isIdle());
     }
 
     public function testLongSocketPathsAreRejectedBeforeFork(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        (new SyncInvoker(new Config(['serverName' => str_repeat('a', 120)])))->__generateWorkerProcess();
+        WorkerRegistry::fromConfig(new Config(['serverName' => str_repeat('a', 120)]));
     }
 
     public function testBindFailureIsReportedBeforeFork(): void
@@ -72,7 +71,7 @@ final class SyncInvokerTest extends TestCase
         $config = new Config(['tempDir' => '/tmp/si-missing-' . bin2hex(random_bytes(5))]);
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Could not listen');
-        (new SyncInvoker($config))->__generateWorkerProcess();
+        WorkerRegistry::fromConfig($config);
     }
 
     public function testServerNameRejectsNonAlphanumericValues(): void
@@ -106,7 +105,7 @@ final class SyncInvokerTest extends TestCase
         $config->restore(['maxExecuteNum' => -1]);
     }
 
-    public function testWorkerCountMustFitTheSharedTable(): void
+    public function testWorkerCountMustFitTheRegistryCapacity(): void
     {
         $config = new Config(['workerNum' => 1]);
         self::assertSame(1, $config->getWorkerNum());

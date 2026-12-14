@@ -10,4 +10,19 @@ final class Response
         public readonly string $msg = '',
     ) {
     }
+
+    public static function ok(mixed $result): self
+    {
+        return new self(ResponseStatus::Ok, $result);
+    }
+
+    public static function timeout(): self
+    {
+        return new self(ResponseStatus::Timeout, msg: 'Call deadline exceeded');
+    }
+
+    public static function transportError(string $message): self
+    {
+        return new self(ResponseStatus::TransportError, msg: $message);
+    }
 }

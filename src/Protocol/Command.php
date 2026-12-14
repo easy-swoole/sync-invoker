@@ -1,17 +1,24 @@
 <?php
 
-
 namespace EasySwoole\SyncInvoker\Protocol;
-
 
 class Command
 {
-    protected ?string $action = null;
-    protected array $arg = [];
-    // Absolute deadline in seconds on the local monotonic clock.
-    protected ?float $expireTime = null;
-    private bool $limitWorkerLife = false;
     private int $reservationId = 0;
+
+    public function __construct(
+        protected ?string $action = null,
+        protected array $arg = [],
+        protected ?float $expireTime = null,
+        private bool $limitWorkerLife = false,
+    ) {
+    }
+
+    // Driver hooks can inspect the reservation, but only the request header carries it.
+    public function __sleep(): array
+    {
+        return ['action', 'arg', 'expireTime', 'limitWorkerLife'];
+    }
 
     public function getReservationId(): int
     {
