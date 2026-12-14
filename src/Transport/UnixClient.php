@@ -32,8 +32,11 @@ final class UnixClient
                 return self::failure($socket, $call, 'send request', $delivery);
             }
 
-            $body = PacketReader::readResponse($socket, $call);
+            $body = PacketReader::readResponse($socket, $call, $error);
             if ($body === false) {
+                if ($error !== null) {
+                    return $call->isExpired() ? Response::timeout() : Response::transportError($error);
+                }
                 return self::failure($socket, $call, 'receive response');
             }
         } finally {

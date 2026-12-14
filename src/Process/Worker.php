@@ -15,6 +15,8 @@ use Swoole\Process;
 
 class Worker extends AbstractUnixProcess
 {
+    private const ERROR_RESPONSE_TIMEOUT = 0.05;
+
     private int $executed = 0;
     private bool $retiring = false;
 
@@ -130,7 +132,7 @@ class Worker extends AbstractUnixProcess
         unset($body);
         $expires = $command?->getExpireTime();
         if ($command === null || $expires === null || !is_finite($expires)) {
-            $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), 1);
+            $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), self::ERROR_RESPONSE_TIMEOUT);
             return;
         }
 

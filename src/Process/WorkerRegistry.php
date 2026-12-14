@@ -56,7 +56,7 @@ final class WorkerRegistry
     public function tryAcquire(Deadline $deadline): ?array
     {
         $count = count($this->slots);
-        $start = random_int(0, $count - 1);
+        $start = $count === 1 ? 0 : mt_rand(0, $count - 1);
         for ($i = 0; $i < $count; ++$i) {
             $slot = $this->slots[($start + $i) % $count];
             $token = $slot->reserve($deadline);

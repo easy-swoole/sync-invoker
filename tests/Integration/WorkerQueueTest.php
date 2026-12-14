@@ -204,6 +204,7 @@ final class WorkerQueueTest extends TestCase
                 $client->unencodableResult(),
                 $client->unreadableResult(),
             ];
+            self::assertSame('Worker could not decode request', $failures[1]->msg);
             foreach ($failures as $failure) {
                 self::assertSame(ResponseStatus::TransportError, $failure->status);
                 self::assertNotSame('', $failure->msg);

@@ -8,17 +8,28 @@ use Swoole\Coroutine\Socket;
 
 final class PacketReader
 {
-    public static function readResponse(Socket $socket, Deadline $deadline): string|false
+    public static function readResponse(Socket $socket, Deadline $deadline, ?string &$error = null): string|false
     {
-        $header = self::readBytes($socket, Protocol::RESPONSE_HEADER_SIZE, $deadline);
-        if ($header === false) {
-            return false;
+        $error = null;
+        $body = false;
+        $header = self::readBytes($socket, Protocol::RESPONSE_HEADER_SIZE, $deadline, $eof);
+        if ($header !== false) {
+            $length = unpack('N', $header)[1];
+            if ($length === 0) {
+                $error = 'Invalid worker response length';
+                return false;
+            }
+            $body = self::readBytes($socket, $length, $deadline, $eof);
         }
-        return self::readBytes($socket, unpack('N', $header)[1], $deadline);
+        if ($eof) {
+            $error = 'Worker closed connection before completing response';
+        }
+        return $body;
     }
 
-    public static function readBytes(Socket $socket, int $length, Deadline $deadline): string|false
+    public static function readBytes(Socket $socket, int $length, Deadline $deadline, ?bool &$eof = null): string|false
     {
+        $eof = false;
         if ($length <= 0) {
             return false;
         }
@@ -30,6 +41,7 @@ final class PacketReader
             }
             $chunk = $socket->recv(min($length, 65536), $remaining);
             if ($chunk === false || $chunk === '') {
+                $eof = $chunk === '';
                 return false;
             }
             $data .= $chunk;
