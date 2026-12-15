@@ -2,6 +2,7 @@
 
 namespace EasySwoole\SyncInvoker\Tests\Integration;
 
+use EasySwoole\Component\Process\Exception as ProcessException;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
@@ -9,6 +10,7 @@ use EasySwoole\SyncInvoker\Driver\AbstractDriver;
 use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
+use EasySwoole\SyncInvoker\Process\WorkerSlot;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
@@ -170,6 +172,79 @@ final class WorkerLifeTest extends TestCase
             usleep(1000);
         }
         self::assertSame($pid, $result->get());
+    }
+
+    public function testListenReadyPublishesWorkerAndRestoresUmaskBeforeAcceptYields(): void
+    {
+        $slot = new WorkerSlot($this->directory . '/startup.sock');
+        $slot->register(123); // Simulate a previous worker that could not unregister.
+        $config = new Config();
+        $config->setOnWorkerStart(static function () use ($slot, &$starting): void {
+            $starting = [$slot->pid(), $slot->isIdle(), file_exists($slot->socketPath), umask()];
+        });
+        $worker = new StartupWorker($config, 0, $slot);
+
+        $original = umask(0027);
+        try {
+            Coroutine\run(static function () use ($worker, $slot, &$listening): void {
+                Coroutine::create(static fn () => $worker->run($worker->getArg()));
+                // The first accept() has yielded, but deferred callbacks have not run yet.
+                $listening = [$slot->pid(), $slot->isIdle(), umask()];
+                $worker->stop();
+            });
+            self::assertSame([0, false, false, 0027], $starting);
+            self::assertSame([getmypid(), true, 0027], $listening);
+            self::assertSame(0600, fileperms($slot->socketPath) & 0777);
+            self::assertFalse($slot->isIdle());
+            self::assertSame(0, $slot->pid());
+        } finally {
+            umask($original);
+        }
+    }
+
+    public function testBindFailureRestoresUmaskAndLeavesSlotOffline(): void
+    {
+        $slot = new WorkerSlot($this->directory . '/missing/worker.sock');
+        $worker = new Worker(new Config(), 0, $slot);
+        $original = umask(0027);
+        try {
+            Coroutine\run(static function () use ($worker, &$failure): void {
+                try {
+                    // Swoole can also emit a warning for the missing directory.
+                    @$worker->run($worker->getArg());
+                } catch (ProcessException $exception) {
+                    $failure = $exception;
+                }
+            });
+            self::assertInstanceOf(ProcessException::class, $failure);
+            self::assertStringContainsString(' bind ', $failure->getMessage());
+            self::assertSame(0027, umask());
+            self::assertFalse($slot->isIdle());
+            self::assertSame(0, $slot->pid());
+        } finally {
+            umask($original);
+        }
+    }
+
+    public function testShutdownDuringInitializationSkipsListening(): void
+    {
+        $slot = new WorkerSlot($this->directory . '/stopped.sock');
+        $config = new Config();
+        $worker = new StartupWorker($config, 0, $slot);
+        $config->setOnWorkerStart($worker->stop(...));
+        $worker->run($worker->getArg());
+        self::assertFileDoesNotExist($slot->socketPath);
+        self::assertFalse($slot->isIdle());
+        self::assertSame(0, $slot->pid());
+    }
+
+    public function testSigtermUnregistersListeningWorker(): void
+    {
+        $this->startServer();
+        self::assertTrue(Process::kill($this->workerPid, SIGTERM));
+        $this->assertExit($this->workerPid, 0);
+        self::assertSame([], $this->registry->workerInfo());
+        self::assertFalse($this->registry->slot(0)->isIdle());
     }
 
     public function testSecondWorkerCanTakeAWaitingCallWhileFirstIsBusy(): void
@@ -351,6 +426,14 @@ final class WorkerLifeTest extends TestCase
             throw $failure;
         }
         $this->assertExit($this->workerPid);
+    }
+}
+
+final class StartupWorker extends Worker
+{
+    public function stop(): void
+    {
+        $this->onShutDown();
     }
 }
 

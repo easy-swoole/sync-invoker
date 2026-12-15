@@ -10,13 +10,13 @@ use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use EasySwoole\SyncInvoker\Transport\PacketReader;
 use Swoole\Coroutine\Socket;
-use Swoole\Event;
 use Swoole\Process;
 
 class Worker extends AbstractUnixProcess
 {
     private const ERROR_RESPONSE_TIMEOUT = 0.05;
 
+    private ?int $previousUmask = null;
     private int $executed = 0;
     private bool $retiring = false;
 
@@ -44,9 +44,16 @@ class Worker extends AbstractUnixProcess
             return;
         }
 
+        $path = $this->slot->socketPath;
+        if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
+            throw new \RuntimeException("Refusing to replace non-socket file {$path}");
+        }
+        // Restrict only socket creation. Restore the mask before dispatch or on bind failure.
+        $this->previousUmask = umask(0177);
         try {
-            $this->listen($arg);
+            parent::run($arg);
         } finally {
+            $this->restoreUmask();
             $this->slot->unregister();
             if ($this->retiring) {
                 Process::kill(getmypid(), SIGTERM);
@@ -54,39 +61,26 @@ class Worker extends AbstractUnixProcess
         }
     }
 
-    private function listen(mixed $arg): void
+    protected function onListenReady(): void
     {
-        $path = $this->slot->socketPath;
-        if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
-            throw new \RuntimeException("Refusing to replace non-socket file {$path}");
+        $this->restoreUmask();
+        if (!$this->isShutDown) {
+            $this->slot->register(getmypid());
         }
-        $mask = umask(0177);
-        try {
-            // AbstractUnixProcess sets socketServer after listen(), then yields in accept().
-            Event::defer(function () use (&$mask): void {
-                if ($mask !== null) {
-                    umask($mask);
-                    $mask = null;
-                }
-                if (!$this->isShutDown && isset($this->socketServer)) {
-                    $this->slot->register(getmypid());
-                }
-            });
-            parent::run($arg);
-        } finally {
-            if ($mask !== null) {
-                umask($mask);
-            }
+    }
+
+    private function restoreUmask(): void
+    {
+        if ($this->previousUmask !== null) {
+            umask($this->previousUmask);
+            $this->previousUmask = null;
         }
     }
 
     protected function onShutDown(): void
     {
-        $this->isShutDown = true;
         $this->slot->offline();
-        if (isset($this->socketServer)) {
-            parent::onShutDown();
-        }
+        parent::onShutDown();
     }
 
     public function onAccept(Socket $socket): void

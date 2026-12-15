@@ -29,7 +29,7 @@ php --ri swoole
 composer require easyswoole/sync-invoker
 ```
 
-如果你已经在本仓库的源码目录里，改用 `composer install` 即可。
+当前版本依赖 `easyswoole/component ^2.5.8`，Composer 会自动安装。升级已有项目时，请一并更新 Component。如果你已经在本仓库的源码目录里，改用 `composer install` 即可。
 
 > **`limitWorkerLife()` 仅在 `2.2.5` 之后的版本中提供。**可用 `composer show easyswoole/sync-invoker` 查看项目中安装的版本。
 
@@ -165,7 +165,7 @@ curl -sS http://127.0.0.1:9501/limit
 
 ## 调用流程
 
-`attachServer()` 在创建子进程前为每个同步 worker 分配一个 `WorkerSlot` 和独立的 Socket 路径。每个 `WorkerSlot` 用共享原子变量保存该进程的 PID、预约状态和执行超时记录。worker 完成初始化、开始监听后，才会标记自己空闲。
+`attachServer()` 在创建子进程前为每个同步 worker 分配一个 `WorkerSlot` 和独立的 Socket 路径。每个 `WorkerSlot` 用共享原子变量保存该进程的 PID、预约状态和执行超时记录。worker 先执行 `onWorkerStart` 初始化业务资源。Unix Socket 监听成功后，Component 在第一次 `accept()` 之前调用 `onListenReady()`，此时 worker 才登记 PID 并标记自己空闲。初始化期间或监听失败时，客户端无法预约该 worker。
 
 客户端从随机位置开始查找空闲 worker。它使用原子比较并交换（CAS）把空闲状态改为带截止时间的预约 ID。即使多个客户端同时看到同一个空闲 worker，也只有一个能预约成功。
 
@@ -330,7 +330,7 @@ protected function onException(\Throwable $throwable): void
 | `setWatchdogInterval()` | `50` | Watchdog 扫描间隔，单位为**毫秒**，范围为 1～2147483647。影响过期预约回收和超时强杀。客户端重试间隔最长为 50ms，投递预算为 500ms，这两项不随该配置变化。 |
 | `setServerName()` | `EasySwoole` | 用于进程名和 Socket 文件名，只允许非空 ASCII 字母和数字。 |
 | `setTempDir()` | `sys_get_temp_dir()` | 存放 Unix Socket 的目录。确保运行服务的用户能在其中创建文件。 |
-| `setOnWorkerStart()` | `null` | 每个同步 worker 启动时、首次接收连接前执行的回调。 |
+| `setOnWorkerStart()` | `null` | 每个同步 worker 启动后、创建监听 Socket 前执行一次。 |
 
 **定期回收。** 例如 `$config->setMaxExecuteNum(1000)` 表示每个 worker 在执行第 1000 笔任务后尝试回复并关闭连接，随后直接退出，不再标为空闲。只有进入 Driver 的任务才计数，排队过期的请求不计数。新 worker 从零开始计数。
 
