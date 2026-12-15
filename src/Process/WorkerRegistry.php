@@ -29,10 +29,10 @@ final class WorkerRegistry
         if (!is_dir($dir) || !is_writable($dir)) {
             throw new \RuntimeException("Could not listen in Unix socket directory {$dir}");
         }
-        $suffix = bin2hex(random_bytes(4));
+        $prefix = rtrim($dir, '/') . "/SyncInvoker.{$config->getServerName()}";
         $paths = [];
         for ($i = 0; $i < $config->getWorkerNum(); ++$i) {
-            $path = "{$dir}/SyncInvoker.{$config->getServerName()}.{$suffix}.{$i}.sock";
+            $path = "{$prefix}.{$i}.sock";
             if (strlen($path) > (PHP_OS_FAMILY === 'Linux' ? 107 : 103)) {
                 throw new \InvalidArgumentException("Unix socket path is too long: {$path}");
             }

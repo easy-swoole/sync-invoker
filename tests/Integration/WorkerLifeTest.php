@@ -43,11 +43,11 @@ final class WorkerLifeTest extends TestCase
         self::assertTrue(mkdir($this->directory, 0700));
     }
 
-    private function startServer(int $workerNum = 1, int $maxExecuteNum = 0): void
+    private function startServer(int $workerNum = 1, int $maxExecuteNum = 0, string $serverName = 'Life'): void
     {
         $config = new Config([
             'tempDir' => $this->directory,
-            'serverName' => 'Life',
+            'serverName' => $serverName,
             'workerNum' => $workerNum,
             'maxExecuteNum' => $maxExecuteNum,
         ]);
@@ -245,6 +245,36 @@ final class WorkerLifeTest extends TestCase
         $this->assertExit($this->workerPid, 0);
         self::assertSame([], $this->registry->workerInfo());
         self::assertFalse($this->registry->slot(0)->isIdle());
+    }
+
+    public function testNewRegistryReusesSocketLeftByKilledWorker(): void
+    {
+        $this->startServer();
+        $path = $this->path;
+        self::assertTrue(Process::kill($this->workerPid, SIGKILL));
+        $this->assertExit($this->workerPid);
+        clearstatcache(true, $path);
+        self::assertSame('socket', filetype($path));
+
+        // A service restart creates a fresh registry, unlike a worker replacement.
+        $this->startServer();
+        self::assertSame($path, $this->path);
+        self::assertSame([$path], glob($this->directory . '/*.sock'));
+        self::assertSame($this->workerPid, $this->responsePid($this->enqueue('pid')));
+    }
+
+    public function testDifferentServerNamesRouteToTheirOwnWorkersInOneDirectory(): void
+    {
+        $this->startServer(serverName: 'Orders');
+        $orders = $this->client(2.0);
+        $ordersPid = $this->workerPid;
+        $this->startServer(serverName: 'Reports');
+        $reports = $this->client(2.0);
+
+        Coroutine\run(static function () use ($orders, $reports, &$results): void {
+            $results = [$orders->pid()->result, $reports->pid()->result];
+        });
+        self::assertSame([$ordersPid, $this->workerPid], $results);
     }
 
     public function testSecondWorkerCanTakeAWaitingCallWhileFirstIsBusy(): void

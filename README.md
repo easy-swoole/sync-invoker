@@ -35,6 +35,8 @@ composer require easyswoole/sync-invoker
 
 **从旧版升级。** `invoke()` 和 `Response` 的用法不变。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。**升级时请完整重启服务。** 预约 ID 只在请求头中传递，旧版和新版进程不能混用。`Command` 已移除 `getReservationId()` 和 `setReservationId()`。如果 Driver 需要跟踪业务请求，请自行传入业务 ID。
 
+**共用同一 `tempDir` 的多个 Invoker 同时运行时，必须使用不同的 `serverName`。** 升级前请检查各实例的配置，尤其是都使用默认名称 `EasySwoole` 的项目。
+
 业务代码通过 `$invoker->invoke()` 获取客户端。客户端直接使用挂载时创建的 `WorkerRegistry` 预约 worker。单独启动的进程仅凭 Socket 路径无法预约 worker。
 
 ### 2. 创建服务
@@ -328,15 +330,23 @@ protected function onException(\Throwable $throwable): void
 | `setWorkerNum()` | `3` | 同步 worker 数量，允许 1～256。额外的 Watchdog 不计入这个数量。 |
 | `setMaxExecuteNum()` | `0` | 每个 worker 最多执行多少次任务。0 表示不限制，正整数可用于定期回收进程。 |
 | `setWatchdogInterval()` | `50` | Watchdog 扫描间隔，单位为**毫秒**，范围为 1～2147483647。影响过期预约回收和超时强杀。客户端重试间隔最长为 50ms，投递预算为 500ms，这两项不随该配置变化。 |
-| `setServerName()` | `EasySwoole` | 用于进程名和 Socket 文件名，只允许非空 ASCII 字母和数字。 |
+| `setServerName()` | `EasySwoole` | 用于进程名和 Socket 文件名，只允许非空 ASCII 字母和数字。同一 Socket 目录内同时运行的实例名称必须唯一。 |
 | `setTempDir()` | `sys_get_temp_dir()` | 存放 Unix Socket 的目录。确保运行服务的用户能在其中创建文件。 |
 | `setOnWorkerStart()` | `null` | 每个同步 worker 启动后、创建监听 Socket 前执行一次。 |
 
 **定期回收。** 例如 `$config->setMaxExecuteNum(1000)` 表示每个 worker 在执行第 1000 笔任务后尝试回复并关闭连接，随后直接退出，不再标为空闲。只有进入 Driver 的任务才计数，排队过期的请求不计数。新 worker 从零开始计数。
 
-**多个实例。** 每个 worker 启动时创建自己的 `SyncInvoker.<serverName>.<随机后缀>.<worker编号>.sock`。每个 Invoker 使用独立的随机后缀，避免覆盖仍在运行的实例。替代进程会重新监听对应编号的路径。不要在业务代码中拼接 Socket 路径。
+### Socket 路径与多实例部署
 
-**初始化连接。** 在同步 worker 里创建该进程独享的 SDK 或数据库连接，避免在父进程打开连接再通过 fork 继承。可以把下面的代码放到入门示例的 `attachServer()` 之前。
+每个 worker 使用固定路径 `<tempDir>/SyncInvoker.<serverName>.<worker编号>.sock`，编号从 `0` 开始。例如，目录为 `/tmp`、服务名为 `Demo` 时，第一个 worker 监听 `/tmp/SyncInvoker.Demo.0.sock`。
+
+- **同一服务重启**时，Component 会在绑定前清理原路径上残留的 Socket。worker 被强杀后重新拉起时也会复用该路径。普通文件或符号链接占用该路径时，worker 会拒绝启动。
+- **多个实例同时运行**时，请分别设置不同的 `serverName`（例如 `Orders` 和 `Reports`），或使用不同的 `tempDir`。在不区分大小写的文件系统上，服务名也不要仅靠大小写区分。如果目录和名称都相同，后启动的实例可能覆盖仍在使用的 Socket，导致请求发给错误的 worker。新旧实例并行部署时也要遵守这一点。
+- **从随机后缀版本升级**时，新版本只处理自己的固定路径。旧版残留的 Socket 文件需要在确认对应进程已退出后另行清理。
+
+### 初始化连接
+
+在同步 worker 里创建该进程独享的 SDK 或数据库连接，避免在父进程打开连接再通过 fork 继承。可以把下面的代码放到入门示例的 `attachServer()` 之前。
 
 ```php
 $config->setOnWorkerStart(static function (\EasySwoole\SyncInvoker\Process\Worker $worker): void {

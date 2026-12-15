@@ -45,19 +45,21 @@ final class SyncInvokerTest extends TestCase
         self::assertInstanceOf(Client::class, $invoker->invoke());
     }
 
-    public function testEveryWorkerGetsItsOwnSerialListenerEvenWithTheSameName(): void
+    public function testSerialWorkerPathsAreStableAcrossRegistries(): void
     {
         $config = new Config(['serverName' => 'ServerA1', 'workerNum' => 2, 'tempDir' => '/tmp']);
         [$first, $second] = WorkerRegistry::fromConfig($config)->slots();
-        $other = WorkerRegistry::fromConfig($config)->slot(0);
         $worker = new Worker($config, 0, $first);
-        $path = $worker->getConfig()->getSocketFile();
+
         self::assertFalse($worker->getConfig()->isAsyncCallback());
-        self::assertStringStartsWith('/tmp/SyncInvoker.ServerA1.', $path);
-        self::assertNotSame($path, $second->socketPath);
-        self::assertNotSame($path, $other->socketPath);
-        self::assertFileDoesNotExist($path);
+        self::assertSame('/tmp/SyncInvoker.ServerA1.0.sock', $worker->getConfig()->getSocketFile());
+        self::assertSame('/tmp/SyncInvoker.ServerA1.1.sock', $second->socketPath);
         self::assertFalse($first->isIdle());
+
+        $config->setTempDir('/tmp/');
+        $restarted = WorkerRegistry::fromConfig($config);
+        self::assertSame($first->socketPath, $restarted->slot(0)->socketPath);
+        self::assertSame($second->socketPath, $restarted->slot(1)->socketPath);
     }
 
     public function testLongSocketPathsAreRejectedBeforeFork(): void
