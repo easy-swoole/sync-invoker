@@ -7,7 +7,6 @@ use EasySwoole\SyncInvoker\Client\Response;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
-use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
@@ -337,15 +336,10 @@ final class WorkerQueueTest extends TestCase
                 $config = new Config();
                 $config->setDriver($driver);
                 $tasks = new WorkerRegistry([$path]);
-                $worker = new class($config, 0, $tasks->slot(0)) extends Worker {
-                    public function stop(): void
-                    {
-                        $this->onShutDown();
-                    }
-                };
+                $worker = new InProcessWorker($config, 0, $tasks->slot(0));
                 Coroutine::create(static function () use ($worker, &$failure): void {
                     try {
-                        $worker->run($worker->getArg());
+                        $worker->serve();
                     } catch (\Throwable $throwable) {
                         $failure = $throwable;
                     }

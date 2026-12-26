@@ -2,23 +2,24 @@
 
 namespace EasySwoole\SyncInvoker\Process;
 
-use EasySwoole\Component\Process\AbstractProcess;
-use EasySwoole\Component\Process\Config as ProcessConfig;
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
 use EasySwoole\SyncInvoker\Config;
 use Swoole\Process;
+use Swoole\Timer;
 
 final class Watchdog extends AbstractProcess
 {
     private int $interval;
+    private ?int $timerId = null;
 
     public function __construct(Config $config, private WorkerRegistry $registry)
     {
         $this->interval = $config->getWatchdogInterval();
         $group = $config->getServerName() . '.SyncInvoker';
-        $process = new ProcessConfig();
+        $process = new ProcessConfig('watchdog');
         $process->setProcessGroup($group);
         $process->setProcessName($group . '.Watchdog');
-        $process->setPipeType(ProcessConfig::PIPE_TYPE_NONE);
         parent::__construct($process);
     }
 
@@ -27,8 +28,18 @@ final class Watchdog extends AbstractProcess
         foreach ($this->registry->slots() as $slot) {
             $slot->retryInterruptedClaim();
         }
-        if (!$this->addTick($this->interval, $this->scan(...))) {
+        $timerId = Timer::tick($this->interval, $this->scan(...));
+        if ($timerId === false) {
             throw new \RuntimeException('Could not start the worker watchdog');
+        }
+        $this->timerId = $timerId;
+    }
+
+    protected function onShutDown(): void
+    {
+        if ($this->timerId !== null) {
+            Timer::clear($this->timerId);
+            $this->timerId = null;
         }
     }
 

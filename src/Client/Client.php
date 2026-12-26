@@ -28,6 +28,9 @@ class Client
 
     public function __call(string $name, array $arguments): Response
     {
+        if (Coroutine::getCid() < 0) {
+            throw new \LogicException('SyncInvoker calls must run inside a Swoole coroutine');
+        }
         $deadline = Deadline::after($this->timeout);
         $allocation = $this->acquire($deadline);
         if ($allocation instanceof Response) {
@@ -39,7 +42,7 @@ class Client
             $command = new Command($name, $arguments, $deadline->expireTime, $this->limitWorkerLife);
             $packet = Protocol::encodeRequest($command, $token);
             // A custom serializer may yield to another coroutine.
-            if (Coroutine::getCid() >= 0 && Coroutine::isCanceled()) {
+            if (Coroutine::isCanceled()) {
                 return Response::canceled();
             }
             if ($packet === null) {
@@ -55,8 +58,7 @@ class Client
     /** @return array{WorkerSlot, int}|Response */
     private function acquire(Deadline $deadline): array|Response
     {
-        $inCoroutine = Coroutine::getCid() >= 0;
-        if ($inCoroutine && Coroutine::isCanceled()) {
+        if (Coroutine::isCanceled()) {
             return Response::canceled();
         }
         while (!$deadline->isExpired()) {
@@ -71,9 +73,7 @@ class Client
             }
             // Leave time for another attempt without scheduling sub-millisecond timers.
             $wait = min(self::ACQUIRE_INTERVAL, max(0.001, $remaining / 2));
-            if (!$inCoroutine) {
-                usleep((int) ceil($wait * 1e6));
-            } elseif (Coroutine::sleep($wait) === false || Coroutine::isCanceled()) {
+            if (Coroutine::sleep($wait) === false || Coroutine::isCanceled()) {
                 return Response::canceled();
             }
         }

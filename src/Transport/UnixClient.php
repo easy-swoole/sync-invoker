@@ -20,7 +20,7 @@ final class UnixClient
         try {
             $remaining = $delivery->remaining();
             $connected = $remaining > 0 && $socket->connect($path, 0, $remaining);
-            if (Coroutine::getCid() >= 0 && Coroutine::isCanceled()) {
+            if (Coroutine::isCanceled()) {
                 return Response::canceled();
             }
             if (!$connected) {

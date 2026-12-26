@@ -2,8 +2,8 @@
 
 namespace EasySwoole\SyncInvoker\Process;
 
-use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
-use EasySwoole\Component\Process\Socket\UnixProcessConfig;
+use EasySwoole\Process\Socket\AbstractUnixProcess;
+use EasySwoole\Process\Socket\UnixProcessConfig;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
@@ -16,15 +16,14 @@ class Worker extends AbstractUnixProcess
 {
     private const ERROR_RESPONSE_TIMEOUT = 0.05;
 
-    private ?int $previousUmask = null;
+    private bool $stopping = false;
     private int $executed = 0;
     private bool $retiring = false;
 
     public function __construct(private Config $config, int $index, private WorkerSlot $slot)
     {
         $group = $config->getServerName() . '.SyncInvoker';
-        $process = new UnixProcessConfig();
-        $process->setSocketFile($slot->socketPath);
+        $process = new UnixProcessConfig($slot->socketPath, "worker/{$index}");
         $process->setAsyncCallback(false);
         $process->setProcessGroup($group);
         $process->setProcessName("{$group}.Worker.{$index}");
@@ -40,45 +39,45 @@ class Worker extends AbstractUnixProcess
         if ($onStart !== null) {
             $onStart($this);
         }
-        if ($this->isShutDown) {
+        if ($this->stopping) {
             return;
         }
 
-        $path = $this->slot->socketPath;
-        if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
-            throw new \RuntimeException("Refusing to replace non-socket file {$path}");
-        }
-        // Restrict only socket creation. Restore the mask before dispatch or on bind failure.
-        $this->previousUmask = umask(0177);
+        // Process enters acceptLoop() only after run() returns.
+        $mask = umask(0177);
         try {
             parent::run($arg);
         } finally {
-            $this->restoreUmask();
-            $this->slot->unregister();
-            if ($this->retiring) {
-                Process::kill(getmypid(), SIGTERM);
-            }
+            umask($mask);
         }
     }
 
     protected function onListenReady(): void
     {
-        $this->restoreUmask();
-        if (!$this->isShutDown) {
-            $this->slot->register(getmypid());
+        if ($this->stopping) {
+            $this->closeSocketServer();
+            return;
         }
+        $this->slot->register(getmypid());
     }
 
-    private function restoreUmask(): void
+    protected function acceptLoop(bool $asyncCallback): void
     {
-        if ($this->previousUmask !== null) {
-            umask($this->previousUmask);
-            $this->previousUmask = null;
+        try {
+            parent::acceptLoop($asyncCallback);
+        } finally {
+            $this->slot->unregister();
+            if ($this->retiring && !$this->stopping) {
+                // Closing the listener alone would leave the Process heartbeat active.
+                Process::kill(getmypid(), SIGTERM);
+            }
         }
     }
 
     protected function onShutDown(): void
     {
+        $this->stopping = true;
+        // Keep the running task visible to the watchdog until the serial loop exits.
         $this->slot->offline();
         parent::onShutDown();
     }
@@ -107,8 +106,7 @@ class Worker extends AbstractUnixProcess
         } finally {
             $socket->close();
             if ($this->retiring) {
-                $this->slot->offline();
-                $this->isShutDown = true;
+                $this->closeSocketServer();
             } elseif ($accepted) {
                 $this->slot->complete();
             }

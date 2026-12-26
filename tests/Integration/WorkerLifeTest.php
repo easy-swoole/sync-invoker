@@ -2,7 +2,7 @@
 
 namespace EasySwoole\SyncInvoker\Tests\Integration;
 
-use EasySwoole\Component\Process\Exception as ProcessException;
+use EasySwoole\Process\Exception\ProcessException;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
@@ -14,6 +14,7 @@ use EasySwoole\SyncInvoker\Process\WorkerSlot;
 use EasySwoole\SyncInvoker\Protocol\Command;
 use EasySwoole\SyncInvoker\Protocol\Protocol;
 use EasySwoole\SyncInvoker\Support\Deadline;
+use EasySwoole\SyncInvoker\SyncInvoker;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -22,6 +23,7 @@ use Swoole\Atomic\Long;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Swoole\Process;
+use Swoole\Server;
 
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
@@ -60,7 +62,7 @@ final class WorkerLifeTest extends TestCase
         $this->path = $slot->socketPath;
         $this->watchdog = new Watchdog($config, $this->registry);
 
-        $this->workerPid = $this->startChild($worker->getProcess());
+        $this->workerPid = $this->startChild($worker->getSwooleProcess());
         $deadline = hrtime(true) + 2_000_000_000;
         while (!$slot->isIdle() && hrtime(true) < $deadline) {
             usleep(1000);
@@ -182,19 +184,17 @@ final class WorkerLifeTest extends TestCase
         $config->setOnWorkerStart(static function () use ($slot, &$starting): void {
             $starting = [$slot->pid(), $slot->isIdle(), file_exists($slot->socketPath), umask()];
         });
-        $worker = new StartupWorker($config, 0, $slot);
+        $worker = new InProcessWorker($config, 0, $slot);
 
         $original = umask(0027);
         try {
             Coroutine\run(static function () use ($worker, $slot, &$listening): void {
-                Coroutine::create(static fn () => $worker->run($worker->getArg()));
-                // The first accept() has yielded, but deferred callbacks have not run yet.
-                $listening = [$slot->pid(), $slot->isIdle(), umask()];
+                Coroutine::create($worker->serve(...));
+                $listening = [$slot->pid(), $slot->isIdle(), umask(), fileperms($slot->socketPath) & 0777];
                 $worker->stop();
             });
             self::assertSame([0, false, false, 0027], $starting);
-            self::assertSame([getmypid(), true, 0027], $listening);
-            self::assertSame(0600, fileperms($slot->socketPath) & 0777);
+            self::assertSame([getmypid(), true, 0027, 0600], $listening);
             self::assertFalse($slot->isIdle());
             self::assertSame(0, $slot->pid());
         } finally {
@@ -205,13 +205,13 @@ final class WorkerLifeTest extends TestCase
     public function testBindFailureRestoresUmaskAndLeavesSlotOffline(): void
     {
         $slot = new WorkerSlot($this->directory . '/missing/worker.sock');
-        $worker = new Worker(new Config(), 0, $slot);
+        $worker = new InProcessWorker(new Config(), 0, $slot);
         $original = umask(0027);
         try {
             Coroutine\run(static function () use ($worker, &$failure): void {
                 try {
                     // Swoole can also emit a warning for the missing directory.
-                    @$worker->run($worker->getArg());
+                    @$worker->serve();
                 } catch (ProcessException $exception) {
                     $failure = $exception;
                 }
@@ -226,13 +226,36 @@ final class WorkerLifeTest extends TestCase
         }
     }
 
+    public function testWorkerPreservesNonSocketPathsOnStartup(): void
+    {
+        $file = $this->directory . '/occupied.sock';
+        $link = $this->directory . '/broken.sock';
+        file_put_contents($file, 'keep');
+        symlink('missing', $link);
+
+        foreach ([$file, $link] as $path) {
+            $slot = new WorkerSlot($path);
+            $worker = new InProcessWorker(new Config(), 0, $slot);
+            try {
+                $worker->serve();
+                self::fail("Worker started on a non-socket path: {$path}");
+            } catch (ProcessException $exception) {
+                self::assertStringContainsString($path, $exception->getMessage());
+            }
+            self::assertFalse($slot->isIdle());
+            self::assertSame(0, $slot->pid());
+        }
+        self::assertSame('keep', file_get_contents($file));
+        self::assertSame('missing', readlink($link));
+    }
+
     public function testShutdownDuringInitializationSkipsListening(): void
     {
         $slot = new WorkerSlot($this->directory . '/stopped.sock');
         $config = new Config();
-        $worker = new StartupWorker($config, 0, $slot);
+        $worker = new InProcessWorker($config, 0, $slot);
         $config->setOnWorkerStart($worker->stop(...));
-        $worker->run($worker->getArg());
+        $worker->serve();
         self::assertFileDoesNotExist($slot->socketPath);
         self::assertFalse($slot->isIdle());
         self::assertSame(0, $slot->pid());
@@ -245,6 +268,63 @@ final class WorkerLifeTest extends TestCase
         $this->assertExit($this->workerPid, 0);
         self::assertSame([], $this->registry->workerInfo());
         self::assertFalse($this->registry->slot(0)->isIdle());
+    }
+
+    public function testCallOutsideCoroutineDoesNotDeliverToAnIdleWorker(): void
+    {
+        $this->startServer(maxExecuteNum: 1);
+        $client = $this->client(2)->limitWorkerLife();
+        try {
+            $client->hold();
+            self::fail('Expected a call outside a coroutine to be rejected');
+        } catch (\LogicException $error) {
+            self::assertStringContainsString('Swoole coroutine', $error->getMessage());
+        }
+
+        self::assertTrue($this->registry->slot(0)->isIdle());
+        Coroutine\run(static function () use ($client, &$reply): void {
+            $reply = $client->pid();
+        });
+        self::assertSame($this->workerPid, $reply->result);
+        $this->assertExit($this->workerPid, 0);
+        self::assertSame(0, $this->driver->started->get());
+        self::assertNull($this->registry->tryAcquire(Deadline::after(1)));
+    }
+
+    public function testRegisteredWorkerRetiresAndWatchdogStopsWithTheirTimers(): void
+    {
+        $config = new Config(['tempDir' => $this->directory, 'workerNum' => 1, 'maxExecuteNum' => 1]);
+        $config->setDriver(new BlockingDriver());
+        $invoker = new SyncInvoker($config);
+        $server = $this->createMock(Server::class);
+        $server->method('addProcess')->willReturn(0);
+        $invoker->attachServer($server);
+        $processes = $invoker->getProcessRegistry();
+        $worker = $this->startChild($processes->getProcess('worker/0')->getSwooleProcess());
+        $watchdog = $this->startChild($processes->getProcess('watchdog')->getSwooleProcess());
+
+        Coroutine\run(static function () use ($invoker, &$reply): void {
+            $reply = $invoker->invoke(2)->pid();
+        });
+        self::assertSame($worker, $reply->result);
+        $this->assertExit($worker, 0);
+        self::assertSame([], $invoker->workerInfo());
+        self::assertNotNull($processes->getProcessInfo('worker/0')['shutdownAt']);
+
+        // A second heartbeat proves the watchdog finished startup before SIGTERM.
+        $deadline = hrtime(true) + 2_000_000_000;
+        do {
+            $info = $processes->getProcessInfo('watchdog');
+            if ($info !== null && $info['lastHeartbeatDelayMs'] !== null) {
+                break;
+            }
+            usleep(1000);
+        } while (hrtime(true) < $deadline);
+        self::assertSame($watchdog, $info['pid']);
+        self::assertNotNull($info['lastHeartbeatDelayMs']);
+        self::assertTrue(Process::kill($watchdog, SIGTERM));
+        $this->assertExit($watchdog, 0);
+        self::assertNotNull($processes->getProcessInfo('watchdog')['shutdownAt']);
     }
 
     public function testNewRegistryReusesSocketLeftByKilledWorker(): void
@@ -284,7 +364,7 @@ final class WorkerLifeTest extends TestCase
         $this->waitForBlockedWorker();
         $queued = $this->startWaitingCaller();
         $second = new Worker($this->config, 1, $this->registry->slot(1));
-        $pid = $this->startChild($second->getProcess());
+        $pid = $this->startChild($second->getSwooleProcess());
         $this->assertHandledBy($pid, $queued);
         $rows = array_column($this->registry->workerInfo(), 'isAvailable', 'pId');
         self::assertSame(0, $rows[$this->workerPid]);
@@ -307,7 +387,7 @@ final class WorkerLifeTest extends TestCase
         $this->startServer(maxExecuteNum: $scenario === 'recycle' ? 1 : 0);
         $limited = $scenario === 'watchdog';
         if ($limited) {
-            $this->startChild($this->watchdog->getProcess());
+            $this->startChild($this->watchdog->getSwooleProcess());
         }
         $first = $this->enqueue('hold', $limited ? 0.4 : 3.0, $limited);
         $this->waitForBlockedWorker();
@@ -325,7 +405,7 @@ final class WorkerLifeTest extends TestCase
         }
 
         $replacement = new Worker($this->config, 0, $this->registry->slot(0));
-        $newPid = $this->startChild($replacement->getProcess());
+        $newPid = $this->startChild($replacement->getSwooleProcess());
         self::assertNotSame($this->workerPid, $newPid);
         $this->assertHandledBy($newPid, $queued);
     }
@@ -333,7 +413,7 @@ final class WorkerLifeTest extends TestCase
     public function testPartialHeaderCannotHoldWorkerPastReservationAndExpireNextCall(): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getProcess());
+        $this->startChild($this->watchdog->getSwooleProcess());
         $slot = $this->registry->slot(0);
         $token = $slot->reserve(Deadline::after(2.0));
         self::assertNotNull($token);
@@ -353,7 +433,7 @@ final class WorkerLifeTest extends TestCase
     public function testWatchdogReclaimsReservationAfterCallerDiesBeforeConnecting(): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getProcess());
+        $this->startChild($this->watchdog->getSwooleProcess());
         $slot = $this->registry->slot(0);
         $caller = new Process(static function () use ($slot): void {
             $slot->reserve(Deadline::after(5.0));
@@ -378,7 +458,7 @@ final class WorkerLifeTest extends TestCase
     public function testWatchdogKillsExpiredTaskEvenIfCallerDied(): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getProcess());
+        $this->startChild($this->watchdog->getSwooleProcess());
         $client = $this->client(0.5)->limitWorkerLife();
         $caller = new Process(static function () use ($client): void {
             $client->hold();
@@ -410,7 +490,7 @@ final class WorkerLifeTest extends TestCase
         self::assertTrue($this->registry->slot(0)->isTerminating());
 
         // The old watchdog claimed the task but did not send its signal.
-        $this->startChild($this->watchdog->getProcess());
+        $this->startChild($this->watchdog->getSwooleProcess());
         $this->assertExit($this->workerPid);
     }
 
@@ -427,7 +507,7 @@ final class WorkerLifeTest extends TestCase
     public function testOnlyTimeoutOfRunningCallKillsTheChildProcess(string $action): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getProcess());
+        $this->startChild($this->watchdog->getSwooleProcess());
         $failure = null;
         Coroutine\run(function () use ($action, &$failure): void {
             try {
@@ -456,14 +536,6 @@ final class WorkerLifeTest extends TestCase
             throw $failure;
         }
         $this->assertExit($this->workerPid);
-    }
-}
-
-final class StartupWorker extends Worker
-{
-    public function stop(): void
-    {
-        $this->onShutDown();
     }
 }
 

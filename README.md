@@ -10,13 +10,15 @@ $reply = $invoker->invoke(2.0)->slow();
 
 当前协程会等待结果，其他协程可以继续运行。`2.0` 表示调用方愿意等 **2 秒**，排队时间也算在内。
 
+**请在 Swoole 协程里调用业务方法。** 挂载成功后，可以在协程外用 `invoke()` 创建客户端，也可以提前调用 `limitWorkerLife()`。实际调用 `slow()` 等业务方法时，如果当前没有协程，客户端会在预约 worker 之前抛出 `LogicException`，不会投递任务。下方示例通过 `enable_coroutine` 开启 HTTP 请求协程。
+
 [快速开始](#快速开始) · [读取结果](#读取结果) · [调用流程](#调用流程) · [超时与强杀](#超时与强杀) · [编写 Driver](#编写-driver) · [配置参考](#配置参考) · [常见问题](#常见问题)
 
 ## 快速开始
 
 ### 1. 安装
 
-需要 PHP CLI 8.1+、Swoole 扩展 5.1+、Composer，以及支持 Unix Socket 和进程信号的操作系统。先确认命令行使用的 PHP 已加载 Swoole。
+需要 PHP CLI（`>=8.2, <9.0`）、Swoole 扩展（`>=6.2.0`）、Composer，以及支持 Unix Socket 和进程信号的操作系统。先确认命令行使用的 PHP 已加载 Swoole。
 
 ```bash
 php -v
@@ -29,11 +31,11 @@ php --ri swoole
 composer require easyswoole/sync-invoker
 ```
 
-当前版本依赖 `easyswoole/component ^2.5.8`，Composer 会自动安装。升级已有项目时，请一并更新 Component。如果你已经在本仓库的源码目录里，改用 `composer install` 即可。
+Composer 会自动安装 `easyswoole/process ^1.0.3` 和 `easyswoole/spl ^2.0`。在本仓库的源码目录里，直接运行 `composer install` 即可。
 
 > **`limitWorkerLife()` 仅在 `2.2.5` 之后的版本中提供。**可用 `composer show easyswoole/sync-invoker` 查看项目中安装的版本。
 
-**从旧版升级。** `invoke()` 和 `Response` 的用法不变。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。**升级时请完整重启服务。** 预约 ID 只在请求头中传递，旧版和新版进程不能混用。`Command` 已移除 `getReservationId()` 和 `setReservationId()`。如果 Driver 需要跟踪业务请求，请自行传入业务 ID。
+**从旧版升级。** 请确认业务方法都在协程里调用。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。**升级时请完整重启服务。** 预约 ID 只在请求头中传递，旧版和新版进程不能混用。`Command` 已移除 `getReservationId()` 和 `setReservationId()`。如果 Driver 需要跟踪业务请求，请自行传入业务 ID。
 
 **共用同一 `tempDir` 的多个 Invoker 同时运行时，必须使用不同的 `serverName`。** 升级前请检查各实例的配置，尤其是都使用默认名称 `EasySwoole` 的项目。
 
@@ -167,7 +169,9 @@ curl -sS http://127.0.0.1:9501/limit
 
 ## 调用流程
 
-`attachServer()` 在创建子进程前为每个同步 worker 分配一个 `WorkerSlot` 和独立的 Socket 路径。每个 `WorkerSlot` 用共享原子变量保存该进程的 PID、预约状态和执行超时记录。worker 先执行 `onWorkerStart` 初始化业务资源。Unix Socket 监听成功后，Component 在第一次 `accept()` 之前调用 `onListenReady()`，此时 worker 才登记 PID 并标记自己空闲。初始化期间或监听失败时，客户端无法预约该 worker。
+`attachServer()` 通过每个 SyncInvoker 实例独立的 `ProcessRegistry` 把同步 worker 和 Watchdog 挂载到 Swoole Server。进程启动后会向这个注册表报告 PID 和心跳。
+
+客户端通过 `WorkerRegistry` 预约同步 worker。每个 worker 有一条独立的 Socket 路径和一个 `WorkerSlot`，用共享原子变量保存 PID、预约状态和执行超时记录。worker 先执行 `onWorkerStart` 初始化业务资源。Unix Socket 监听成功后，Process 组件在第一次 `accept()` 之前调用 `onListenReady()`，此时 worker 才在 `WorkerSlot` 中登记 PID 并标记自己空闲。初始化期间或监听失败时，客户端无法预约该 worker。
 
 客户端从随机位置开始查找空闲 worker。它使用原子比较并交换（CAS）把空闲状态改为带截止时间的预约 ID。即使多个客户端同时看到同一个空闲 worker，也只有一个能预约成功。
 
@@ -324,6 +328,8 @@ protected function onException(\Throwable $throwable): void
 
 在 `attachServer()` 前完成配置，并且只挂载一次。没有设置 Driver 时，挂载会抛出 `LogicException`。挂载时会确定进程数量和各 worker 的 Socket 路径。修改配置后重启服务使其生效。
 
+所有 worker 和 Watchdog 都挂载成功后，才能获取进程注册表和调用客户端。若挂载中途失败，部分进程可能已添加到 Swoole Server。此时应终止本次启动，修复问题后重新启动服务。
+
 | 配置方法 | 默认值 | 用途 |
 | --- | --- | --- |
 | `setDriver()` | 需设置 | 传入一个 `AbstractDriver` 子类实例。 |
@@ -340,7 +346,7 @@ protected function onException(\Throwable $throwable): void
 
 每个 worker 使用固定路径 `<tempDir>/SyncInvoker.<serverName>.<worker编号>.sock`，编号从 `0` 开始。例如，目录为 `/tmp`、服务名为 `Demo` 时，第一个 worker 监听 `/tmp/SyncInvoker.Demo.0.sock`。
 
-- **同一服务重启**时，Component 会在绑定前清理原路径上残留的 Socket。worker 被强杀后重新拉起时也会复用该路径。普通文件或符号链接占用该路径时，worker 会拒绝启动。
+- **同一服务重启**时，Process 组件会在绑定前清理原路径上残留的 Socket。worker 被强杀后重新拉起时也会复用该路径。普通文件或符号链接占用该路径时，worker 会拒绝启动。
 - **多个实例同时运行**时，请分别设置不同的 `serverName`（例如 `Orders` 和 `Reports`），或使用不同的 `tempDir`。在不区分大小写的文件系统上，服务名也不要仅靠大小写区分。如果目录和名称都相同，后启动的实例可能覆盖仍在使用的 Socket，导致请求发给错误的 worker。新旧实例并行部署时也要遵守这一点。
 - **从随机后缀版本升级**时，新版本只处理自己的固定路径。旧版残留的 Socket 文件需要在确认对应进程已退出后另行清理。
 
@@ -350,11 +356,13 @@ protected function onException(\Throwable $throwable): void
 
 ```php
 $config->setOnWorkerStart(static function (\EasySwoole\SyncInvoker\Process\Worker $worker): void {
-    $index = $worker->getArg()['workerIndex'];
+    $index = $worker->getConfig()->getArg()['workerIndex'];
     error_log("同步 worker {$index} 启动");
     // 在这里初始化当前进程独享的连接。
 });
 ```
+
+`Worker::getArg()` 已移除。启动回调通过 `$worker->getConfig()->getArg()` 读取进程参数，其中 `workerIndex` 是从 0 开始的编号，`config` 是当前 SyncInvoker 的配置对象。需要操作原生 `Swoole\Process` 时，使用 `$worker->getSwooleProcess()`。
 
 ## 常见问题
 
@@ -369,6 +377,18 @@ $workers = $invoker->workerInfo();
 ```
 
 `pId` 是进程 ID。`isAvailable` 为 `1` 表示空闲，`0` 表示已被预约、正在处理请求或正在退出。这个列表是已登记同步 worker 的状态快照，不包含 Watchdog。列表下标不能当作 worker 编号，空闲状态也不能保证下一次请求无需排队。
+
+### 如何查看进程心跳和重启次数
+
+```php
+$processes = $invoker->getProcessRegistry();
+$worker = $processes?->getProcessInfo('worker/0');
+$watchdog = $processes?->getProcessInfo('watchdog');
+```
+
+挂载前 `getProcessRegistry()` 返回 `null`。挂载后，按 `worker/0`、`worker/1` 等编号或 `watchdog` 查询。进程首次登记前，`getProcessInfo()` 返回 `null`。登记后可查看 `pid`、最近心跳时间 `lastHeartbeatAt` 和正常退出时间 `shutdownAt`。同一次服务运行中，`generation` 从 1 开始，每次重新拉起该进程时加 1。
+
+同步阻塞的业务代码可能延迟心跳。判断 worker 是否空闲请查看 `workerInfo()`。
 
 ### 为什么收到 TransportError
 

@@ -2,9 +2,12 @@
 
 namespace EasySwoole\SyncInvoker\Tests;
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
+use EasySwoole\SyncInvoker\Exception\Exception;
+use EasySwoole\SyncInvoker\Process\Watchdog;
 use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\SyncInvoker;
@@ -33,6 +36,27 @@ final class SyncInvokerTest extends TestCase
         $invoker->attachServer($server);
     }
 
+    public function testFailedAttachDoesNotPublishEitherRegistry(): void
+    {
+        $config = new Config(['workerNum' => 1]);
+        $config->setDriver(new class extends AbstractDriver {});
+        $invoker = new SyncInvoker($config);
+        $server = $this->createMock(Server::class);
+        $server->expects(self::exactly(2))->method('addProcess')->willReturn(0, false);
+
+        try {
+            $invoker->attachServer($server);
+            self::fail('Expected the watchdog registration to fail');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('watchdog', $error->getMessage());
+        }
+
+        self::assertNull($invoker->getProcessRegistry());
+        self::assertSame([], $invoker->workerInfo());
+        $this->expectException(Exception::class);
+        $invoker->invoke();
+    }
+
     public function testAttachCreatesWorkersAndWatchdog(): void
     {
         $config = new Config(['workerNum' => 2]);
@@ -40,9 +64,26 @@ final class SyncInvokerTest extends TestCase
         $invoker = new SyncInvoker($config);
         $server = $this->createMock(Server::class);
         $server->expects(self::exactly(3))->method('addProcess')->willReturn(0);
+        self::assertNull($invoker->getProcessRegistry());
         $invoker->attachServer($server);
+        $registry = $invoker->getProcessRegistry();
+        self::assertInstanceOf(ProcessRegistry::class, $registry);
+        self::assertSame(['worker/0', 'worker/1', 'watchdog'], array_keys($registry->getProcessList()));
+        $worker = $registry->getProcess('worker/1');
+        self::assertInstanceOf(Worker::class, $worker);
+        self::assertFalse(method_exists($worker, 'getArg'));
+        self::assertSame(['workerIndex' => 1, 'config' => $config], $worker->getConfig()->getArg());
+        self::assertInstanceOf(Watchdog::class, $registry->getProcess('watchdog'));
         self::assertSame([], $invoker->workerInfo());
         self::assertInstanceOf(Client::class, $invoker->invoke());
+    }
+
+    public function testCallOutsideCoroutineFailsEvenWhenNoWorkerIsAvailable(): void
+    {
+        $client = new Client(new WorkerRegistry(['offline.sock']), 0.01);
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Swoole coroutine');
+        $client->ping();
     }
 
     public function testSerialWorkerPathsAreStableAcrossRegistries(): void
