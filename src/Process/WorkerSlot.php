@@ -5,7 +5,7 @@ namespace EasySwoole\SyncInvoker\Process;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use Swoole\Atomic\Long;
 
-/** All fields are shared across forks. Sequences survive worker restarts. */
+/** All fields are shared across forks. The sequence survives worker restarts. */
 final class WorkerSlot
 {
     private const OFFLINE = -2;
@@ -18,8 +18,8 @@ final class WorkerSlot
 
     private Long $pid;
     private Long $state;
-    private Long $reservationSequence;
-    private Long $taskSequence;
+    // Reservations pack the low bits. Watched executions use the full sequence.
+    private Long $sequence;
     // 0 = no watched task, positive = executing, negative = termination claimed.
     private Long $runningTaskId;
     private Long $executionDeadline;
@@ -28,8 +28,7 @@ final class WorkerSlot
     {
         $this->pid = new Long();
         $this->state = new Long(self::OFFLINE);
-        $this->reservationSequence = new Long();
-        $this->taskSequence = new Long();
+        $this->sequence = new Long();
         $this->runningTaskId = new Long();
         $this->executionDeadline = new Long();
     }
@@ -60,12 +59,18 @@ final class WorkerSlot
 
     public function isIdle(): bool
     {
-        return $this->state->get() === self::IDLE;
+        return self::isReservable($this->state->get());
+    }
+
+    private static function isReservable(int $state): bool
+    {
+        return $state === self::IDLE || ($state > 0 && self::expiresAt($state) <= hrtime(true));
     }
 
     public function reserve(Deadline $deadline): ?int
     {
-        if (!$this->isIdle()) {
+        $observed = $this->state->get();
+        if (!self::isReservable($observed)) {
             return null;
         }
 
@@ -76,8 +81,9 @@ final class WorkerSlot
         }
         // Round only the packed timestamp. The client still enforces the exact call deadline.
         $expiresMs = intdiv($expires + 999_999, 1_000_000);
-        $token = ($expiresMs << self::SEQUENCE_BITS) | ($this->reservationSequence->add(1) & self::SEQUENCE_MASK);
-        return $this->state->cmpset(self::IDLE, $token) ? $token : null;
+        $token = ($expiresMs << self::SEQUENCE_BITS) | ($this->sequence->add(1) & self::SEQUENCE_MASK);
+        // Replace an expired reservation directly, only if it is still the one we observed.
+        return $this->state->cmpset($observed, $token) ? $token : null;
     }
 
     public static function expiresAt(int $token): int
@@ -102,20 +108,12 @@ final class WorkerSlot
         return $token > 0 && $this->state->cmpset($token, self::IDLE);
     }
 
-    public function reclaim(int $nowNanos): void
-    {
-        $token = $this->state->get();
-        if ($token > 0 && self::expiresAt($token) <= $nowNanos) {
-            $this->cancel($token);
-        }
-    }
-
     public function accept(int $token): bool
     {
         if ($token <= 0 || !$this->state->cmpset($token, self::BUSY)) {
             return false;
         }
-        // A delayed caller might arrive before the next watchdog tick.
+        // A reservation can expire while the worker is reading the header.
         if (self::expiresAt($token) <= hrtime(true)) {
             $this->complete();
             return false;
@@ -133,7 +131,7 @@ final class WorkerSlot
         if ($this->runningTaskId->get() !== 0) {
             throw new \LogicException('Worker already has a running task');
         }
-        $id = $this->taskSequence->add(1);
+        $id = $this->sequence->add(1);
         $this->executionDeadline->set($deadline->nanoseconds());
         $this->runningTaskId->set($id);
         return $id;

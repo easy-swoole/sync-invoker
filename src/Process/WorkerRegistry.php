@@ -7,16 +7,14 @@ use EasySwoole\SyncInvoker\Support\Deadline;
 
 final class WorkerRegistry
 {
-    public const CAPACITY = 256;
-
     /** @var list<WorkerSlot> */
     private array $slots = [];
 
     /** @param list<string> $socketPaths */
     public function __construct(array $socketPaths)
     {
-        if (!$socketPaths || count($socketPaths) > self::CAPACITY) {
-            throw new \InvalidArgumentException('Worker count must be between 1 and ' . self::CAPACITY);
+        if (!$socketPaths) {
+            throw new \InvalidArgumentException('At least one worker socket path is required');
         }
         foreach ($socketPaths as $path) {
             $this->slots[] = new WorkerSlot($path);

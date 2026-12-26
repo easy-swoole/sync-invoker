@@ -4,7 +4,6 @@ namespace EasySwoole\SyncInvoker;
 
 use EasySwoole\Spl\SplBean;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
-use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 
 class Config extends SplBean
 {
@@ -24,8 +23,8 @@ class Config extends SplBean
 
     public function setWorkerNum(int $workerNum): void
     {
-        if ($workerNum < 1 || $workerNum > WorkerRegistry::CAPACITY) {
-            throw new \InvalidArgumentException('workerNum must be between 1 and ' . WorkerRegistry::CAPACITY);
+        if ($workerNum < 1) {
+            throw new \InvalidArgumentException('workerNum must be positive');
         }
         $this->workerNum = $workerNum;
     }
@@ -91,9 +90,9 @@ class Config extends SplBean
 
     public function restore(array $data = []): static
     {
-        foreach (['serverName', 'workerNum', 'maxExecuteNum', 'watchdogInterval'] as $key) {
-            if (array_key_exists($key, $data)) {
-                $setter = 'set' . ucfirst($key);
+        foreach ($this->allProperty() as $key) {
+            $setter = 'set' . ucfirst($key);
+            if (array_key_exists($key, $data) && is_callable([$this, $setter])) {
                 $this->{$setter}($data[$key]);
                 unset($data[$key]);
             }
@@ -104,7 +103,7 @@ class Config extends SplBean
     public function validate(): void
     {
         if (!isset($this->driver)) {
-            throw new \LogicException('Configure a Driver with setDriver() before attachServer()');
+            throw new \LogicException('Configure a Driver with setDriver() before attachRegistry()');
         }
     }
 

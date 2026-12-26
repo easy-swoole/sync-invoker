@@ -217,10 +217,12 @@ final class WorkerQueueTest extends TestCase
         $this->withWorker(function (WorkerRegistry $registry, QueueDriver $driver): void {
             $slot = $registry->slot(0);
             $deadline = Deadline::after(3.0);
-            $old = $slot->reserve($deadline);
-            $slot->reclaim(PHP_INT_MAX);
+            $old = $slot->reserve(Deadline::after(0.02));
+            Coroutine::sleep(0.04);
+            self::assertSame(1, $registry->workerInfo()[0]['isAvailable']);
             $next = $slot->reserve($deadline);
             self::assertNotNull($next);
+            self::assertFalse($slot->cancel($old));
             $late = $this->enqueueRecord($slot->socketPath, $deadline->expireTime, 'late', $old);
             self::assertFalse(PacketReader::readResponse($late, Deadline::after(1.0)));
             self::assertFalse($slot->isIdle());
@@ -267,7 +269,7 @@ final class WorkerQueueTest extends TestCase
             $partial = pack('NJ', 100, $token) . 'x';
             self::assertSame(strlen($partial), $stalled->sendAll($partial, 1.0));
             Coroutine::sleep(0.03);
-            $slot->reclaim(PHP_INT_MAX);
+            self::assertNull($slot->reserve(Deadline::after(1.0)));
             self::assertFalse($slot->isIdle());
             self::assertFalse($slot->cancel($token));
             self::assertSame('next', (new Client($registry, 2.0))->record('next')->result);
@@ -284,7 +286,7 @@ final class WorkerQueueTest extends TestCase
             Coroutine::create(static fn () => $reply->push($client->record('first', new SlowDecode())));
             Coroutine::sleep(0.55);
             $slot = $registry->slot(0);
-            $slot->reclaim(hrtime(true));
+            self::assertNull($slot->reserve(Deadline::after(1.0)));
             self::assertFalse($slot->isIdle());
             self::assertSame('next', $client->record('next')->result);
             self::assertSame('first', $reply->pop(1)->result);

@@ -2,6 +2,8 @@
 
 namespace EasySwoole\SyncInvoker\Tests\Process;
 
+use EasySwoole\SyncInvoker\Config;
+use EasySwoole\SyncInvoker\Process\Worker;
 use EasySwoole\SyncInvoker\Process\WorkerRegistry;
 use EasySwoole\SyncInvoker\Support\Deadline;
 use PHPUnit\Framework\TestCase;
@@ -40,15 +42,28 @@ final class WorkerRegistryTest extends TestCase
         self::assertFalse($this->registry->slot(1)->isIdle());
     }
 
-    public function testEveryWorkerCanRegisterAtCapacity(): void
+    public function testEmptyRegistryCannotBeUsedForDispatch(): void
     {
-        $paths = array_map(static fn (int $i) => "worker-{$i}.sock", range(0, WorkerRegistry::CAPACITY - 1));
-        $registry = new WorkerRegistry($paths);
-        for ($id = 0; $id < WorkerRegistry::CAPACITY; ++$id) {
-            $registry->slot($id)->register(1000 + $id);
-        }
-        self::assertCount(WorkerRegistry::CAPACITY, $registry->workerInfo());
-        self::assertSame(1255, $registry->slot(255)->pid());
+        $this->expectException(\InvalidArgumentException::class);
+        new WorkerRegistry([]);
+    }
+
+    public function testCallerCleanupClearsWatchedTaskAndIgnoresOldPidAfterRestart(): void
+    {
+        $slot = $this->registry->slot(0);
+        $worker = new Worker(new Config(), 0, $slot);
+        $pid = $slot->pid();
+        $task = $slot->startTask(Deadline::after(1));
+        $worker->cleanupAfterExit($pid);
+        self::assertSame(0, $slot->pid());
+        self::assertFalse($slot->isIdle());
+        self::assertFalse($slot->finishTask($task));
+
+        $slot->register($pid + 10);
+        $token = $slot->reserve(Deadline::after(1));
+        $worker->cleanupAfterExit($pid);
+        self::assertSame($pid + 10, $slot->pid());
+        self::assertTrue($slot->accept($token));
     }
 
     public function testIndependentDeadlinesAndWorkerLocalSequences(): void

@@ -10,7 +10,7 @@ $reply = $invoker->invoke(2.0)->slow();
 
 当前协程会等待结果，其他协程可以继续运行。`2.0` 表示调用方愿意等 **2 秒**，排队时间也算在内。
 
-**请在 Swoole 协程里调用业务方法。** 挂载成功后，可以在协程外用 `invoke()` 创建客户端，也可以提前调用 `limitWorkerLife()`。实际调用 `slow()` 等业务方法时，如果当前没有协程，客户端会在预约 worker 之前抛出 `LogicException`，不会投递任务。下方示例通过 `enable_coroutine` 开启 HTTP 请求协程。
+**请在 Swoole 协程里调用业务方法。** 注册成功后，可以在协程外用 `invoke()` 创建客户端，也可以提前调用 `limitWorkerLife()`。实际调用 `slow()` 等业务方法时，如果当前没有协程，客户端会在预约 worker 之前抛出 `LogicException`，不会投递任务。下方示例通过 `enable_coroutine` 开启 HTTP 请求协程。
 
 [快速开始](#快速开始) · [读取结果](#读取结果) · [调用流程](#调用流程) · [超时与强杀](#超时与强杀) · [编写 Driver](#编写-driver) · [配置参考](#配置参考) · [常见问题](#常见问题)
 
@@ -33,13 +33,7 @@ composer require easyswoole/sync-invoker
 
 Composer 会自动安装 `easyswoole/process ^1.0.3` 和 `easyswoole/spl ^2.0`。在本仓库的源码目录里，直接运行 `composer install` 即可。
 
-> **`limitWorkerLife()` 仅在 `2.2.5` 之后的版本中提供。**可用 `composer show easyswoole/sync-invoker` 查看项目中安装的版本。
-
-**从旧版升级。** 请确认业务方法都在协程里调用。客户端现在先预约空闲 worker，再向它投递任务。无需配置 `asyncAccept` 或 `maxConcurrency`，如在自己的配置文件中声明过这两项，可以移除。用 `setWorkerNum()` 调整并行执行的任务数。**升级时请完整重启服务。** 预约 ID 只在请求头中传递，旧版和新版进程不能混用。`Command` 已移除 `getReservationId()` 和 `setReservationId()`。如果 Driver 需要跟踪业务请求，请自行传入业务 ID。
-
-**共用同一 `tempDir` 的多个 Invoker 同时运行时，必须使用不同的 `serverName`。** 升级前请检查各实例的配置，尤其是都使用默认名称 `EasySwoole` 的项目。
-
-业务代码通过 `$invoker->invoke()` 获取客户端。客户端直接使用挂载时创建的 `WorkerRegistry` 预约 worker。单独启动的进程仅凭 Socket 路径无法预约 worker。
+由主框架或应用创建一个 `ProcessRegistry`，把它传给 `$invoker->attachRegistry($registry)`。SyncInvoker 只注册同步 worker 和 Watchdog。所有组件注册完成后，由调用者统一启动和管理进程。
 
 ### 2. 创建服务
 
@@ -48,6 +42,7 @@ Composer 会自动安装 `easyswoole/process ^1.0.3` 和 `easyswoole/spl ^2.0`�
 ```php
 <?php
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
 use EasySwoole\SyncInvoker\Driver\AbstractDriver;
@@ -81,8 +76,12 @@ $config->setDriver(new DemoDriver());
 $server = new Server('127.0.0.1', 9501);
 $server->set(['worker_num' => 1, 'enable_coroutine' => true]);
 
+$registry = new ProcessRegistry();
 $invoker = new SyncInvoker($config);
-$invoker->attachServer($server); // 在 start() 前挂载一次
+$invoker->attachRegistry($registry);
+
+// 其他组件和自定义进程也可以在此处注册。
+$registry->attachToServer($server); // 由调用者在 start() 前统一挂载一次
 
 // HTTP 业务进程在请求协程里发起调用。
 $server->on('request', static function (Request $request, HttpResponse $http) use ($invoker): void {
@@ -169,17 +168,61 @@ curl -sS http://127.0.0.1:9501/limit
 
 ## 调用流程
 
-`attachServer()` 通过每个 SyncInvoker 实例独立的 `ProcessRegistry` 把同步 worker 和 Watchdog 挂载到 Swoole Server。进程启动后会向这个注册表报告 PID 和心跳。
+### 注册与进程托管
+
+多个组件可以共用主框架创建的 `ProcessRegistry`。如果框架已提供注册表，直接传入同一个实例，统一由框架托管。下面演示如何组合支持 `attachRegistry()` 的组件和自定义进程。
+
+```php
+$registry = new ProcessRegistry();
+$task->attachRegistry($registry);
+$crontab->attachRegistry($registry);
+$invoker->attachRegistry($registry);
+$registry->addProcess($bridgeProcess);
+```
+
+`attachRegistry()` 只添加进程定义。调用者完成所有注册后再选择托管方式。
+
+- 使用 Swoole Server 时，调用 `$registry->attachToServer($server)`，再启动 Server。
+- 独立运行时，可以把注册表交给 `EasySwoole\Process\ProcessSupervisor`。由调用者决定何时启动、停止和重启进程。若希望 worker 回收或被强杀后自动补充，需要配置相应的重启策略。
+
+进程启动后会向注册表报告 PID 和心跳。业务进程要使用注册时创建的 `$invoker`，以便共享 worker 状态。单独启动的外部进程仅凭 Socket 路径无法预约 worker。
+
+### 独立托管时，谁负责清理退出的 worker
+
+正常退出的 worker 会自行注销。被 `SIGKILL` 强杀的 worker 无法执行退出代码。若没有替代进程启动，已退出的空闲 worker 可能仍被预约，导致连接失败。
+
+使用 `ProcessSupervisor` 时，由调用者在父进程的 `onProcessExit()` 中清理。下面的示例使用已经完成注册的 `$registry`，独立运行，进程退出后不自动重启。
+
+```php
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessSupervisor;
+use EasySwoole\SyncInvoker\Process\Worker;
+
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->onProcessExit(static function (AbstractProcess $process, int $pid): bool {
+    if ($process instanceof Worker) {
+        $process->cleanupAfterExit($pid);
+    }
+    return false;
+});
+$supervisor->run();
+```
+
+如果已有退出回调，把清理逻辑放入现有回调，再执行自己的重启策略。使用其他托管方式时，也应在**确认子进程退出后、启动替代进程前**同步清理。传入已退出进程的 PID。仅当 PID 与当前登记一致时，`cleanupAfterExit()` 才清除该 worker 的调度状态和执行超时记录。它不会关闭其他进程、删除 Socket 或重投任务。
+
+使用快速开始中的 Swoole Server 时，由 Server 回收并拉起替代进程。新 worker 启动时也会重置自己的调度状态。
+
+### 预约与投递
 
 客户端通过 `WorkerRegistry` 预约同步 worker。每个 worker 有一条独立的 Socket 路径和一个 `WorkerSlot`，用共享原子变量保存 PID、预约状态和执行超时记录。worker 先执行 `onWorkerStart` 初始化业务资源。Unix Socket 监听成功后，Process 组件在第一次 `accept()` 之前调用 `onListenReady()`，此时 worker 才在 `WorkerSlot` 中登记 PID 并标记自己空闲。初始化期间或监听失败时，客户端无法预约该 worker。
 
-客户端从随机位置开始查找空闲 worker。它使用原子比较并交换（CAS）把空闲状态改为带截止时间的预约 ID。即使多个客户端同时看到同一个空闲 worker，也只有一个能预约成功。
+客户端从随机位置开始查找可预约的 worker。**空闲的 worker 和预约已过期但尚未接单的 worker 都可以预约。** 客户端用一次原子比较并交换（CAS），把刚读到的状态直接替换为带截止时间的新预约 ID。多个客户端同时看到同一笔过期预约时，只有一个能替换成功。
 
 ```mermaid
 flowchart TD
     A["调用业务方法，计算总截止时间"] --> B{"还有时间吗？"}
     B -->|否| T["返回 Timeout"]
-    B -->|是| C{"预约到空闲 worker？"}
+    B -->|是| C{"成功预约空闲 worker 或接管过期预约？"}
     C -->|否| D["当前协程等待最多 50ms"]
     D --> B
     C -->|是| E["编码请求，连接该 worker 并发送任务"]
@@ -199,9 +242,11 @@ flowchart TD
 2. B 先完成。C 下次尝试时就有机会预约刚空闲的 worker，无需等待 A 完成。如果 C 等待期间已经超时，客户端直接返回 `Timeout`，没有任务发给 worker。
 3. 预约失败后，客户端按剩余时间的一半等待，最短 1ms，最长 50ms。例如还剩 30ms 时，约 15ms 后就会再试。剩余不足 1ms 时不再等待，直接返回超时。多个等待者会重新竞争，**不保证先到先执行**。
 
-**投递预算为 500ms**。从预约成功开始，请求编码、连接、发送和 worker 收包共用这份预算。如果本次调用更早到期，就用调用的截止时间。预约 ID 中的截止时间向上取整到毫秒，以免预约提前失效。客户端仍按原始的 `expireTime` 限制调用总耗时。收到完整的 12 字节请求头后，worker 先用预约 ID 原子确认接单，再读取包体。旧请求无法接管或释放新的预约。
+**投递预算为 500ms**。从预约成功开始，请求编码、连接、发送和 worker 收包共用这份预算。如果本次调用更早到期，就用调用的截止时间。预约 ID 中的截止时间向上取整到毫秒，以免预约提前失效。客户端仍按原始的 `expireTime` 限制调用总耗时。
 
-接单后，worker 保持忙碌直到本次处理结束。包体没有按时收齐，worker 就关闭连接并释放自己。包体按时收齐后，反序列化和业务执行使用本次调用的剩余总预算。即使反序列化超过 500ms，Watchdog 也不会把正在处理请求的 worker 标为空闲。
+**未接单的预约采用惰性回收。** 例如，A 预约成功后连接失败，客户端会主动取消自己的预约。如果 A 的进程在连接前意外退出，来不及取消，B 就能在预约到期后直接接管，无需等待 Watchdog 扫描。worker 接单和客户端取消时都要核对预约 ID，因此 A 迟到的请求或取消操作都不会影响 B。
+
+**接单后不能再接管。** worker 收到完整的 12 字节请求头，确认预约 ID 匹配且未过期，便标记忙碌并读取包体。包体没有按时收齐，worker 就关闭连接并释放自己。包体按时收齐后，反序列化和业务执行使用本次调用的剩余总预算。即使反序列化超过 500ms，其他客户端也要等这个 worker 处理完才能预约它。
 
 **每个 worker 串行执行。** 即使 Driver 在协程中让出了执行权，该 worker 也会等当前任务处理结束，再接收下一条连接。等待中的任务保存在调用方，没有持久化队列。
 
@@ -221,12 +266,18 @@ flowchart TD
 | 超时时任务在哪里 | 普通调用（`/slow`） | 开启 `limitWorkerLife()`（`/limit`） |
 | --- | --- | --- |
 | 还在等空闲 worker | 直接返回，未投递任务 | 同样返回，不会终止正在执行其他任务的 worker |
-| 已预约，worker 尚未确认接单 | 预约失效后跳过请求 | 只回收过期预约，不发强杀信号 |
+| 已预约，worker 尚未确认接单 | 预约失效后跳过请求，后续调用可接管 | 同样处理，不触发强杀 |
 | 已接单，正在读包体或反序列化 | 读包受投递截止时间限制，解码后若已超时则跳过业务 | 同样处理，此时尚未登记强杀 |
 | 正在执行 Driver、序列化或释放返回值 | 客户端停止等待，worker 继续执行 | 客户端停止等待，Watchdog 扫描到仍在执行的过期任务时终止该 worker |
 | 已经开始写回响应 | 回写失败时丢弃响应 | 登记已清除，不再强杀 |
 
 **收到 `Timeout` 不能证明任务没有执行。** 例如，订单已经写入数据库，客户端却没能及时收到响应。强杀也无法撤销已经发生的写入。涉及扣款、发消息或写文件时，重试前应先查业务状态，或使用同一个业务唯一键去重。
+
+### 为什么需要独立的 Watchdog
+
+如果同步 SDK 一直阻塞，worker 自己的定时器可能无法运行，调用方进程也可能已经退出。因此每个 SyncInvoker 额外注册一个独立的 Watchdog 进程，**只负责处理启用了 `limitWorkerLife()` 的任务执行超时**。它默认每 **50ms** 检查一次执行记录。只有任务超过截止时间且仍在运行，Watchdog 才向对应的 worker 发送 `SIGKILL`。普通调用超时不会触发强杀。
+
+Watchdog 停止期间，客户端仍能预约 worker、接管过期预约，客户端的超时机制也照常生效。此时即使开启了 `limitWorkerLife()`，也要等 Watchdog 恢复后才能检查并终止仍在执行的超时任务。进程退出后的清理和重启由托管方负责。
 
 ### Watchdog 如何避免误杀
 
@@ -256,11 +307,10 @@ sequenceDiagram
     end
 ```
 
-- 每个 Invoker 启动一个独立的 Watchdog，默认每 **50ms** 检查一次。扫描间隔不延长客户端的等待时间。对于 200ms 的超时，通常在 200～250ms 之间发现超时，系统调度可能带来额外延迟。
-- Watchdog 会回收过期但尚未接单的预约。例如调用方预约成功后意外退出，worker 仍能在预约过期后重新接单。回收操作只对原预约 ID 生效。
-- 只有启用 `limitWorkerLife()` 的任务才登记执行超时。worker 在执行前分配自己的执行序号。Watchdog 按 worker 编号和执行序号核对任务，原子标记成功后才发信号。执行结束或异常时清除当前登记，替代进程启动时重置登记但沿用递增序号，防止旧超时误杀新任务。若任务在下一次扫描之前已结束并清除了登记，worker 可以继续服务。
+- 扫描间隔不延长客户端的等待时间。默认配置下，200ms 的超时通常会在 200～250ms 之间被发现，系统调度可能带来额外延迟。
+- 每个 `WorkerSlot` 用同一个递增计数器生成预约序号和执行序号。预约 ID 由截止时间和序号的低 20 位组成。启用 `limitWorkerLife()` 时，worker 在执行前再取一个完整序号，连同执行截止时间一起登记。替代进程启动时清除旧登记，沿用原计数器。
+- Watchdog 按 worker 编号和执行序号核对任务，原子标记成功后才发信号。如果任务在下一次扫描之前已结束并清除了登记，worker 可以继续服务，旧任务的超时记录不会影响新任务。
 - worker 序列化结果并释放本次调用的局部返回值后，才清除登记。如果释放时触发了阻塞的析构函数，Watchdog 仍能处理超时。其他地方还持有引用时，对象可能在之后才析构，这部分不受本次超时保护。
-- 调用方进程意外退出也不会中断 Watchdog 的检查。如果 worker 已经接单，调用方断开连接不会自动取消执行。
 - `SIGKILL` 会跳过 worker 内的 `finally`、析构函数和进程退出回调。仅对可以中断、能够承受进程重启的操作开启此选项。
 
 `limitWorkerLife()` 返回一个新的客户端副本。下面两个调用各有自己的 2 秒预算，只有第二次开启强杀。
@@ -273,7 +323,7 @@ $limited = $client->limitWorkerLife()->slow();
 
 ### worker 退出时，后面排队的任务怎么办
 
-假设只有一个同步 worker。它正在执行 A，B 还在调用方等待空闲 worker。只要服务继续运行且 B 还有足够时间，A 所在进程退出后，B 可以预约新进程。
+假设只有一个同步 worker。它正在执行 A，B 还在调用方等待空闲 worker。如果调用者选用的托管方式会在 A 所在进程退出后拉起新 worker，且 B 还有足够时间，B 就可以预约新进程。
 
 | A 的情况 | A 的调用方 | 尚未预约的 B |
 | --- | --- | --- |
@@ -326,33 +376,38 @@ protected function onException(\Throwable $throwable): void
 
 ## 配置参考
 
-在 `attachServer()` 前完成配置，并且只挂载一次。没有设置 Driver 时，挂载会抛出 `LogicException`。挂载时会确定进程数量和各 worker 的 Socket 路径。修改配置后重启服务使其生效。
+在 `attachRegistry()` 前完成配置。每个 SyncInvoker 实例只能注册一次。通过 `new Config([...])` 或 `restore([...])` 传入的配置与直接调用 setter 使用相同的校验规则。例如，传入的 `onWorkerStart` 必须是有效的 PHP 回调或 `null`，无效值会在加载配置时抛出 `TypeError`。没有设置 Driver 时，注册会抛出 `LogicException`。
 
-所有 worker 和 Watchdog 都挂载成功后，才能获取进程注册表和调用客户端。若挂载中途失败，部分进程可能已添加到 Swoole Server。此时应终止本次启动，修复问题后重新启动服务。
+SyncInvoker 会先构造全部 worker 和 Watchdog，再逐个调用 `addProcess()`。进程 ID 超长等构造错误不会向注册表写入进程。若注册期间发生 ID 冲突，先前成功添加的进程会保留。此时应终止本次启动，修复配置后使用新的注册表重新启动。
+
+注册成功后就可以用 `invoke()` 创建客户端。实际投递需要等待 worker 启动并监听 Socket，这段等待计入调用超时。
 
 | 配置方法 | 默认值 | 用途 |
 | --- | --- | --- |
 | `setDriver()` | 需设置 | 传入一个 `AbstractDriver` 子类实例。 |
-| `setWorkerNum()` | `3` | 同步 worker 数量，允许 1～256。额外的 Watchdog 不计入这个数量。 |
+| `setWorkerNum()` | `3` | 同步 worker 数量，必须是正整数。额外的 Watchdog 不计入这个数量。 |
 | `setMaxExecuteNum()` | `0` | 每个 worker 最多执行多少次任务。0 表示不限制，正整数可用于定期回收进程。 |
-| `setWatchdogInterval()` | `50` | Watchdog 扫描间隔，单位为**毫秒**，范围为 1～2147483647。影响过期预约回收和超时强杀。客户端重试间隔最长为 50ms，投递预算为 500ms，这两项不随该配置变化。 |
-| `setServerName()` | `EasySwoole` | 用于进程名和 Socket 文件名，只允许非空 ASCII 字母和数字。同一 Socket 目录内同时运行的实例名称必须唯一。 |
+| `setWatchdogInterval()` | `50` | Watchdog 检查执行超时的间隔，单位为**毫秒**，范围为 1～2147483647。只影响强杀检查频率。预约过期后即可接管，客户端重试间隔最长为 50ms，投递预算为 500ms。 |
+| `setServerName()` | `EasySwoole` | 用于进程 ID、进程名和 Socket 文件名，只允许非空 ASCII 字母和数字。共用注册表或 Socket 目录的实例要使用不同的名称。 |
 | `setTempDir()` | `sys_get_temp_dir()` | 存放 Unix Socket 的目录。确保运行服务的用户能在其中创建文件。 |
 | `setOnWorkerStart()` | `null` | 每个同步 worker 启动后、创建监听 Socket 前执行一次。 |
 
+**注册表容量。** 每个实例需要 `workerNum + 1` 个进程名额。共用注册表时，调用者应为所有组件和其他登记进程预留足够的容量。实际能启动的进程数还受系统资源限制。
+
 **定期回收。** 例如 `$config->setMaxExecuteNum(1000)` 表示每个 worker 在执行第 1000 笔任务后尝试回复并关闭连接，随后直接退出，不再标为空闲。只有进入 Driver 的任务才计数，排队过期的请求不计数。新 worker 从零开始计数。
 
-### Socket 路径与多实例部署
+### 进程 ID、Socket 路径与多实例部署
+
+进程 ID 与进程名相同。服务名为 `Demo` 时，首个 worker 的 ID 是 `Demo.SyncInvoker.Worker.0`，Watchdog 的 ID 是 `Demo.SyncInvoker.Watchdog`。Process 组件要求每个 ID 最多 63 字节。**共用同一个注册表的多个 Invoker 必须设置不同的 `serverName`**，即使使用了不同的 Socket 目录。
 
 每个 worker 使用固定路径 `<tempDir>/SyncInvoker.<serverName>.<worker编号>.sock`，编号从 `0` 开始。例如，目录为 `/tmp`、服务名为 `Demo` 时，第一个 worker 监听 `/tmp/SyncInvoker.Demo.0.sock`。
 
 - **同一服务重启**时，Process 组件会在绑定前清理原路径上残留的 Socket。worker 被强杀后重新拉起时也会复用该路径。普通文件或符号链接占用该路径时，worker 会拒绝启动。
-- **多个实例同时运行**时，请分别设置不同的 `serverName`（例如 `Orders` 和 `Reports`），或使用不同的 `tempDir`。在不区分大小写的文件系统上，服务名也不要仅靠大小写区分。如果目录和名称都相同，后启动的实例可能覆盖仍在使用的 Socket，导致请求发给错误的 worker。新旧实例并行部署时也要遵守这一点。
-- **从随机后缀版本升级**时，新版本只处理自己的固定路径。旧版残留的 Socket 文件需要在确认对应进程已退出后另行清理。
+- **共用 Socket 目录**时，即使使用不同的注册表，也要设置不同的 `serverName`。在不区分大小写的文件系统上，服务名也不要仅靠大小写区分。路径相同时，后启动的实例可能覆盖仍在使用的 Socket，导致请求发给错误的 worker。
 
 ### 初始化连接
 
-在同步 worker 里创建该进程独享的 SDK 或数据库连接，避免在父进程打开连接再通过 fork 继承。可以把下面的代码放到入门示例的 `attachServer()` 之前。
+在同步 worker 里创建该进程独享的 SDK 或数据库连接，避免在父进程打开连接再通过 fork 继承。可以把下面的代码放到入门示例的 `attachRegistry()` 之前。
 
 ```php
 $config->setOnWorkerStart(static function (\EasySwoole\SyncInvoker\Process\Worker $worker): void {
@@ -362,7 +417,7 @@ $config->setOnWorkerStart(static function (\EasySwoole\SyncInvoker\Process\Worke
 });
 ```
 
-`Worker::getArg()` 已移除。启动回调通过 `$worker->getConfig()->getArg()` 读取进程参数，其中 `workerIndex` 是从 0 开始的编号，`config` 是当前 SyncInvoker 的配置对象。需要操作原生 `Swoole\Process` 时，使用 `$worker->getSwooleProcess()`。
+启动回调通过 `$worker->getConfig()->getArg()` 读取进程参数，其中 `workerIndex` 是从 0 开始的编号，`config` 是当前 SyncInvoker 的配置对象。需要操作原生 `Swoole\Process` 时，使用 `$worker->getSwooleProcess()`。
 
 ## 常见问题
 
@@ -376,17 +431,19 @@ $workers = $invoker->workerInfo();
 // ]
 ```
 
-`pId` 是进程 ID。`isAvailable` 为 `1` 表示空闲，`0` 表示已被预约、正在处理请求或正在退出。这个列表是已登记同步 worker 的状态快照，不包含 Watchdog。列表下标不能当作 worker 编号，空闲状态也不能保证下一次请求无需排队。
+`pId` 是进程 ID。`isAvailable` 为 `1` 表示可预约，包括空闲和预约已过期但尚未接单两种情况。`0` 表示预约仍有效、正在处理请求或正在退出。`workerInfo()` 只读取状态，不会清除过期预约。
+
+这个列表是已登记同步 worker 的状态快照，不包含 Watchdog。列表下标不能当作 worker 编号，可预约也不能保证下一次请求无需排队。
 
 ### 如何查看进程心跳和重启次数
 
 ```php
-$processes = $invoker->getProcessRegistry();
-$worker = $processes?->getProcessInfo('worker/0');
-$watchdog = $processes?->getProcessInfo('watchdog');
+// 使用注册时传给 SyncInvoker 的同一个 ProcessRegistry。
+$worker = $registry->getProcessInfo('Demo.SyncInvoker.Worker.0');
+$watchdog = $registry->getProcessInfo('Demo.SyncInvoker.Watchdog');
 ```
 
-挂载前 `getProcessRegistry()` 返回 `null`。挂载后，按 `worker/0`、`worker/1` 等编号或 `watchdog` 查询。进程首次登记前，`getProcessInfo()` 返回 `null`。登记后可查看 `pid`、最近心跳时间 `lastHeartbeatAt` 和正常退出时间 `shutdownAt`。同一次服务运行中，`generation` 从 1 开始，每次重新拉起该进程时加 1。
+进程首次登记前，`getProcessInfo()` 返回 `null`。登记后可查看 `pid`、最近心跳时间 `lastHeartbeatAt` 和正常退出时间 `shutdownAt`。同一次服务运行中，`generation` 从 1 开始，每次重新拉起该进程时加 1。
 
 同步阻塞的业务代码可能延迟心跳。判断 worker 是否空闲请查看 `workerInfo()`。
 
@@ -395,7 +452,7 @@ $watchdog = $processes?->getProcessInfo('watchdog');
 先查看 `$reply->msg`，再对照服务日志和 `workerInfo()` 排查。
 
 - 出现 `Call canceled before delivery` 时，检查调用方是否在投递前取消了协程。
-- 连接失败时，检查服务是否已经挂载、Socket 路径长度、目录权限及对应的监听文件是否仍然存在。
+- 连接失败时，检查 worker 是否已经启动、Socket 路径长度、目录权限及对应的监听文件是否仍然存在。
 - 发送或接收中断时，检查进程是否异常退出、被 Watchdog 终止或达到回收次数。
 - 编码或解码失败时，检查参数和结果能否序列化，相关类能否在两端加载。
 
@@ -411,14 +468,14 @@ $watchdog = $processes?->getProcessInfo('watchdog');
 
 | 关注点 | 入口 |
 | --- | --- |
-| 配置与挂载 | [Config](src/Config.php)、[SyncInvoker](src/SyncInvoker.php) |
+| 配置与进程注册 | [Config](src/Config.php)、[SyncInvoker](src/SyncInvoker.php) |
 | 客户端调用与超时 | [Client](src/Client/Client.php)、[Deadline](src/Support/Deadline.php) |
 | 消息编码与传输 | [Protocol](src/Protocol/Protocol.php)、[UnixClient](src/Transport/UnixClient.php)、[PacketReader](src/Transport/PacketReader.php) |
 | 执行与回复 | [Worker](src/Process/Worker.php)、[AbstractDriver](src/Driver/AbstractDriver.php) |
 | 进程池与空闲选择 | [WorkerRegistry](src/Process/WorkerRegistry.php) |
 | 预约、执行状态和超时监管 | [WorkerSlot](src/Process/WorkerSlot.php)、[Watchdog](src/Process/Watchdog.php) |
 
-在本仓库根目录运行测试。串行执行和排队过期见 [WorkerQueueTest](tests/Integration/WorkerQueueTest.php)，多进程接单、进程回收和 Watchdog 超时处理见 [WorkerLifeTest](tests/Integration/WorkerLifeTest.php)。
+在本仓库根目录运行测试。串行执行、排队过期和迟到的请求见 [WorkerQueueTest](tests/Integration/WorkerQueueTest.php)。多进程竞争过期预约、调用方意外退出、Watchdog 强杀和退出清理见 [WorkerLifeTest](tests/Integration/WorkerLifeTest.php)。
 
 ```bash
 composer install

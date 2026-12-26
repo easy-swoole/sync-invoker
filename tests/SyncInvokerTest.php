@@ -2,6 +2,8 @@
 
 namespace EasySwoole\SyncInvoker\Tests;
 
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
 use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Config;
@@ -27,55 +29,107 @@ final class SyncInvokerTest extends TestCase
 
     public function testMissingDriverFailsBeforeAnyProcessesAreAdded(): void
     {
-        $server = $this->createMock(Server::class);
-        $server->expects(self::never())->method('addProcess');
+        $registry = new ProcessRegistry();
         $invoker = new SyncInvoker();
-        self::assertSame([], $invoker->workerInfo());
-        $this->expectException(\LogicException::class);
-        $this->expectExceptionMessage('setDriver');
-        $invoker->attachServer($server);
+        try {
+            $invoker->attachRegistry($registry);
+            self::fail('Expected a missing driver to prevent registration');
+        } catch (\LogicException $error) {
+            self::assertStringContainsString('setDriver', $error->getMessage());
+        }
+        self::assertSame([], $registry->getProcessList());
     }
 
-    public function testFailedAttachDoesNotPublishEitherRegistry(): void
+    public function testLongerWorkerIndexCannotLeavePartialDefinitions(): void
     {
-        $config = new Config(['workerNum' => 1]);
-        $config->setDriver(new class extends AbstractDriver {});
+        // IDs for 0 through 9 fit in 63 bytes. Worker 10 is one byte too long.
+        $config = new Config([
+            'serverName' => str_repeat('A', 42),
+            'workerNum' => 11,
+            'tempDir' => '/tmp',
+            'driver' => new class extends AbstractDriver {},
+        ]);
+        $registry = new ProcessRegistry();
         $invoker = new SyncInvoker($config);
-        $server = $this->createMock(Server::class);
-        $server->expects(self::exactly(2))->method('addProcess')->willReturn(0, false);
-
         try {
-            $invoker->attachServer($server);
-            self::fail('Expected the watchdog registration to fail');
-        } catch (\RuntimeException $error) {
-            self::assertStringContainsString('watchdog', $error->getMessage());
+            $invoker->attachRegistry($registry);
+            self::fail('Expected an invalid process ID');
+        } catch (\InvalidArgumentException $error) {
+            self::assertStringContainsString('processId', $error->getMessage());
         }
-
-        self::assertNull($invoker->getProcessRegistry());
-        self::assertSame([], $invoker->workerInfo());
+        self::assertSame([], $registry->getProcessList());
         $this->expectException(Exception::class);
         $invoker->invoke();
     }
 
-    public function testAttachCreatesWorkersAndWatchdog(): void
+    public function testDuplicateProcessIdsDoNotEnableTheSecondInvoker(): void
     {
-        $config = new Config(['workerNum' => 2]);
+        $registry = new ProcessRegistry();
+        $config = new Config(['workerNum' => 1]);
+        $config->setDriver(new class extends AbstractDriver {});
+        (new SyncInvoker($config))->attachRegistry($registry);
+        $first = $registry->getProcessList();
+        $second = new SyncInvoker($config);
+        try {
+            $second->attachRegistry($registry);
+            self::fail('Expected a duplicate process ID to prevent registration');
+        } catch (\LogicException $error) {
+            self::assertStringContainsString('EasySwoole.SyncInvoker.Worker.0', $error->getMessage());
+        }
+        self::assertSame($first, $registry->getProcessList());
+        self::assertSame([], $second->workerInfo());
+        $this->expectException(Exception::class);
+        $this->expectExceptionMessage('attachRegistry()');
+        $second->invoke();
+    }
+
+    public function testInvokerCannotAttachToAnotherRegistry(): void
+    {
+        $invoker = new SyncInvoker();
+        $invoker->getConfig()->setDriver(new class extends AbstractDriver {});
+        $invoker->attachRegistry(new ProcessRegistry());
+        $other = new ProcessRegistry();
+        try {
+            $invoker->attachRegistry($other);
+            self::fail('Expected a second registration to fail');
+        } catch (Exception $error) {
+            self::assertStringContainsString('already attached', $error->getMessage());
+        }
+        self::assertSame([], $other->getProcessList());
+    }
+
+    public function testCallerCanAddMoreProcessesBeforeAttachingRegistryToServer(): void
+    {
+        $config = new Config(['serverName' => 'Demo', 'workerNum' => 2]);
         $config->setDriver(new class extends AbstractDriver {});
         $invoker = new SyncInvoker($config);
-        $server = $this->createMock(Server::class);
-        $server->expects(self::exactly(3))->method('addProcess')->willReturn(0);
-        self::assertNull($invoker->getProcessRegistry());
-        $invoker->attachServer($server);
-        $registry = $invoker->getProcessRegistry();
-        self::assertInstanceOf(ProcessRegistry::class, $registry);
-        self::assertSame(['worker/0', 'worker/1', 'watchdog'], array_keys($registry->getProcessList()));
-        $worker = $registry->getProcess('worker/1');
+        $registry = new ProcessRegistry();
+        $invoker->attachRegistry($registry);
+        self::assertSame([
+            'Demo.SyncInvoker.Worker.0',
+            'Demo.SyncInvoker.Worker.1',
+            'Demo.SyncInvoker.Watchdog',
+        ], array_keys($registry->getProcessList()));
+        $worker = $registry->getProcess('Demo.SyncInvoker.Worker.1');
         self::assertInstanceOf(Worker::class, $worker);
+        self::assertTrue((new ReflectionMethod($worker, 'run'))->isProtected());
+        self::assertTrue((new ReflectionMethod($worker, 'onAccept'))->isProtected());
         self::assertFalse(method_exists($worker, 'getArg'));
         self::assertSame(['workerIndex' => 1, 'config' => $config], $worker->getConfig()->getArg());
-        self::assertInstanceOf(Watchdog::class, $registry->getProcess('watchdog'));
+        self::assertInstanceOf(Watchdog::class, $registry->getProcess('Demo.SyncInvoker.Watchdog'));
+        self::assertSame([], $registry->getProcessInfoList());
         self::assertSame([], $invoker->workerInfo());
         self::assertInstanceOf(Client::class, $invoker->invoke());
+
+        $bridge = (new ProcessConfig('bridge'))->setProcessName('Bridge')->setProcessGroup('Demo');
+        $registry->addProcess(new class($bridge) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+            }
+        });
+        $server = $this->createMock(Server::class);
+        $server->expects(self::exactly(4))->method('addProcess')->willReturn(0);
+        $registry->attachToServer($server);
     }
 
     public function testCallOutsideCoroutineFailsEvenWhenNoWorkerIsAvailable(): void
@@ -148,21 +202,51 @@ final class SyncInvokerTest extends TestCase
         $config->restore(['maxExecuteNum' => -1]);
     }
 
-    public function testWorkerCountMustFitTheRegistryCapacity(): void
+    public function testArrayConfigValidatesWorkerStartCallbackBeforeRegistration(): void
+    {
+        $this->expectException(\TypeError::class);
+        $this->expectExceptionMessage('setOnWorkerStart');
+        new Config(['onWorkerStart' => 'invalidStartCallback']);
+    }
+
+    public function testRestoreUsesSettersAndAllowsClearingWorkerStartCallback(): void
+    {
+        $callback = static function (Worker $worker): void {};
+        $config = new Config(['onWorkerStart' => $callback]);
+        self::assertSame($callback, $config->getOnWorkerStart());
+        try {
+            $config->restore(['onWorkerStart' => 123]);
+            self::fail('Expected an invalid callback to be rejected');
+        } catch (\TypeError $error) {
+            self::assertSame($callback, $config->getOnWorkerStart());
+        }
+        self::assertSame($config, $config->restore(['onWorkerStart' => null]));
+        self::assertNull($config->getOnWorkerStart());
+    }
+
+    public function testWorkerCountMustBePositive(): void
     {
         $config = new Config(['workerNum' => 1]);
         self::assertSame(1, $config->getWorkerNum());
-        $config->setWorkerNum(256);
-        self::assertSame(256, $config->getWorkerNum());
         try {
             $config->setWorkerNum(0);
             self::fail('A pool needs at least one worker');
         } catch (\InvalidArgumentException) {
-            self::assertSame(256, $config->getWorkerNum());
+            self::assertSame(1, $config->getWorkerNum());
         }
 
         $this->expectException(\InvalidArgumentException::class);
-        new Config(['workerNum' => 257]);
+        new Config(['workerNum' => -1]);
+    }
+
+    public function testCallerCanRegisterMoreThan256Workers(): void
+    {
+        $config = new Config(['workerNum' => 257, 'driver' => new class extends AbstractDriver {}]);
+        $registry = new ProcessRegistry(1024);
+        (new SyncInvoker($config))->attachRegistry($registry);
+        self::assertCount(258, $registry->getProcessList());
+        self::assertInstanceOf(Worker::class, $registry->getProcess('EasySwoole.SyncInvoker.Worker.256'));
+        self::assertInstanceOf(Watchdog::class, $registry->getProcess('EasySwoole.SyncInvoker.Watchdog'));
     }
 
     public function testWatchdogIntervalIsInMillisecondsAndMustBePositive(): void

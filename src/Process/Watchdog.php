@@ -17,9 +17,10 @@ final class Watchdog extends AbstractProcess
     {
         $this->interval = $config->getWatchdogInterval();
         $group = $config->getServerName() . '.SyncInvoker';
-        $process = new ProcessConfig('watchdog');
+        $name = $group . '.Watchdog';
+        $process = new ProcessConfig($name);
         $process->setProcessGroup($group);
-        $process->setProcessName($group . '.Watchdog');
+        $process->setProcessName($name);
         parent::__construct($process);
     }
 
@@ -47,7 +48,6 @@ final class Watchdog extends AbstractProcess
     {
         $now = hrtime(true);
         foreach ($this->registry->slots() as $slot) {
-            $slot->reclaim($now);
             $claim = $slot->claimExpiredTask($now);
             if ($claim === null) {
                 continue;

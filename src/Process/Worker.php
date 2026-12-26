@@ -23,15 +23,24 @@ class Worker extends AbstractUnixProcess
     public function __construct(private Config $config, int $index, private WorkerSlot $slot)
     {
         $group = $config->getServerName() . '.SyncInvoker';
-        $process = new UnixProcessConfig($slot->socketPath, "worker/{$index}");
+        $name = "{$group}.Worker.{$index}";
+        $process = new UnixProcessConfig($slot->socketPath, $name);
         $process->setAsyncCallback(false);
         $process->setProcessGroup($group);
-        $process->setProcessName("{$group}.Worker.{$index}");
+        $process->setProcessName($name);
         $process->setArg(['workerIndex' => $index, 'config' => $config]);
         parent::__construct($process);
     }
 
-    public function run(mixed $arg): void
+    /** Called by the owner after reaping the worker and before starting a replacement. */
+    public function cleanupAfterExit(int $pid): void
+    {
+        if ($this->slot->pid() === $pid) {
+            $this->slot->unregister();
+        }
+    }
+
+    protected function run(mixed $arg): void
     {
         // A killed worker cannot clear its own state. Reset before publishing a new PID.
         $this->slot->unregister();
@@ -82,7 +91,7 @@ class Worker extends AbstractUnixProcess
         parent::onShutDown();
     }
 
-    public function onAccept(Socket $socket): void
+    protected function onAccept(Socket $socket): void
     {
         $accepted = false;
         try {
@@ -123,7 +132,7 @@ class Worker extends AbstractUnixProcess
         $command = Protocol::decodeCommand($body);
         unset($body);
         $expires = $command?->getExpireTime();
-        if ($command === null || $expires === null || !is_finite($expires)) {
+        if ($expires === null || !is_finite($expires)) {
             $socket->sendAll(Protocol::pack(Protocol::INVALID_REQUEST), self::ERROR_RESPONSE_TIMEOUT);
             return;
         }

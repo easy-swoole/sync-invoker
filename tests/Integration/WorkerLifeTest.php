@@ -2,7 +2,10 @@
 
 namespace EasySwoole\SyncInvoker\Tests\Integration;
 
+use EasySwoole\Process\AbstractProcess;
 use EasySwoole\Process\Exception\ProcessException;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessSupervisor;
 use EasySwoole\SyncInvoker\Client\Client;
 use EasySwoole\SyncInvoker\Client\ResponseStatus;
 use EasySwoole\SyncInvoker\Config;
@@ -23,7 +26,6 @@ use Swoole\Atomic\Long;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Swoole\Process;
-use Swoole\Server;
 
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
@@ -45,11 +47,11 @@ final class WorkerLifeTest extends TestCase
         self::assertTrue(mkdir($this->directory, 0700));
     }
 
-    private function startServer(int $workerNum = 1, int $maxExecuteNum = 0, string $serverName = 'Life'): void
+    private function startServer(int $workerNum = 1, int $maxExecuteNum = 0): void
     {
         $config = new Config([
             'tempDir' => $this->directory,
-            'serverName' => $serverName,
+            'serverName' => 'Life',
             'workerNum' => $workerNum,
             'maxExecuteNum' => $maxExecuteNum,
         ]);
@@ -296,12 +298,10 @@ final class WorkerLifeTest extends TestCase
         $config = new Config(['tempDir' => $this->directory, 'workerNum' => 1, 'maxExecuteNum' => 1]);
         $config->setDriver(new BlockingDriver());
         $invoker = new SyncInvoker($config);
-        $server = $this->createMock(Server::class);
-        $server->method('addProcess')->willReturn(0);
-        $invoker->attachServer($server);
-        $processes = $invoker->getProcessRegistry();
-        $worker = $this->startChild($processes->getProcess('worker/0')->getSwooleProcess());
-        $watchdog = $this->startChild($processes->getProcess('watchdog')->getSwooleProcess());
+        $processes = new ProcessRegistry();
+        $invoker->attachRegistry($processes);
+        $worker = $this->startChild($processes->getProcess('EasySwoole.SyncInvoker.Worker.0')->getSwooleProcess());
+        $watchdog = $this->startChild($processes->getProcess('EasySwoole.SyncInvoker.Watchdog')->getSwooleProcess());
 
         Coroutine\run(static function () use ($invoker, &$reply): void {
             $reply = $invoker->invoke(2)->pid();
@@ -309,12 +309,12 @@ final class WorkerLifeTest extends TestCase
         self::assertSame($worker, $reply->result);
         $this->assertExit($worker, 0);
         self::assertSame([], $invoker->workerInfo());
-        self::assertNotNull($processes->getProcessInfo('worker/0')['shutdownAt']);
+        self::assertNotNull($processes->getProcessInfo('EasySwoole.SyncInvoker.Worker.0')['shutdownAt']);
 
         // A second heartbeat proves the watchdog finished startup before SIGTERM.
         $deadline = hrtime(true) + 2_000_000_000;
         do {
-            $info = $processes->getProcessInfo('watchdog');
+            $info = $processes->getProcessInfo('EasySwoole.SyncInvoker.Watchdog');
             if ($info !== null && $info['lastHeartbeatDelayMs'] !== null) {
                 break;
             }
@@ -324,7 +324,7 @@ final class WorkerLifeTest extends TestCase
         self::assertNotNull($info['lastHeartbeatDelayMs']);
         self::assertTrue(Process::kill($watchdog, SIGTERM));
         $this->assertExit($watchdog, 0);
-        self::assertNotNull($processes->getProcessInfo('watchdog')['shutdownAt']);
+        self::assertNotNull($processes->getProcessInfo('EasySwoole.SyncInvoker.Watchdog')['shutdownAt']);
     }
 
     public function testNewRegistryReusesSocketLeftByKilledWorker(): void
@@ -343,18 +343,75 @@ final class WorkerLifeTest extends TestCase
         self::assertSame($this->workerPid, $this->responsePid($this->enqueue('pid')));
     }
 
-    public function testDifferentServerNamesRouteToTheirOwnWorkersInOneDirectory(): void
+    public function testOwnerRemovesKilledWorkerFromDispatchWithoutRestartingIt(): void
     {
-        $this->startServer(serverName: 'Orders');
-        $orders = $this->client(2.0);
-        $ordersPid = $this->workerPid;
-        $this->startServer(serverName: 'Reports');
-        $reports = $this->client(2.0);
-
-        Coroutine\run(static function () use ($orders, $reports, &$results): void {
-            $results = [$orders->pid()->result, $reports->pid()->result];
+        $config = new Config([
+            'tempDir' => $this->directory,
+            'serverName' => 'Pool',
+            'workerNum' => 2,
+            'driver' => new BlockingDriver(),
+        ]);
+        $invoker = new SyncInvoker($config);
+        $registry = new ProcessRegistry();
+        $invoker->attachRegistry($registry);
+        $supervisor = new ProcessSupervisor($registry);
+        $supervisor->onProcessExit(static function (AbstractProcess $process, int $pid): bool {
+            if ($process instanceof Worker) {
+                $process->cleanupAfterExit($pid);
+            }
+            return false;
         });
-        self::assertSame([$ordersPid, $this->workerPid], $results);
+
+        $supervisor->start();
+        try {
+            $deadline = hrtime(true) + 2_000_000_000;
+            while (count($invoker->workerInfo()) < 2 && hrtime(true) < $deadline) {
+                usleep(1000);
+            }
+            self::assertCount(2, $invoker->workerInfo());
+            $survivor = $registry->getProcessInfo('Pool.SyncInvoker.Worker.1')['pid'];
+            self::assertTrue($supervisor->kill('Pool.SyncInvoker.Worker.0'));
+            self::assertTrue($supervisor->wait());
+            self::assertSame([['isAvailable' => 1, 'pId' => $survivor]], $invoker->workerInfo());
+
+            Coroutine\run(static function () use ($invoker, &$reply): void {
+                $reply = $invoker->invoke(2)->pid();
+            });
+            self::assertSame($survivor, $reply->result);
+        } finally {
+            $supervisor->shutdown();
+            while ($supervisor->hasChildren()) {
+                $supervisor->wait();
+            }
+        }
+    }
+
+    public function testInvokersSharingARegistryAndDirectoryRouteToTheirOwnWorkers(): void
+    {
+        $registry = new ProcessRegistry();
+        $invokers = [];
+        foreach (['Orders', 'Reports'] as $name) {
+            $config = new Config(['serverName' => $name, 'tempDir' => $this->directory, 'workerNum' => 1]);
+            $config->setDriver(new BlockingDriver());
+            $invokers[$name] = new SyncInvoker($config);
+            $invokers[$name]->attachRegistry($registry);
+        }
+
+        $pids = [];
+        foreach ($registry->getProcessList() as $id => $process) {
+            $pids[$id] = $this->startChild($process->getSwooleProcess());
+        }
+        self::assertCount(4, $pids);
+        Coroutine\run(static function () use ($invokers, &$results): void {
+            foreach ($invokers as $name => $invoker) {
+                $results[$name] = $invoker->invoke(2)->pid()->result;
+            }
+        });
+        foreach ($invokers as $name => $invoker) {
+            self::assertSame($pids["{$name}.SyncInvoker.Worker.0"], $results[$name]);
+            self::assertSame([$results[$name]], array_column($invoker->workerInfo(), 'pId'));
+            self::assertArrayHasKey("{$name}.SyncInvoker.Watchdog", $pids);
+        }
     }
 
     public function testSecondWorkerCanTakeAWaitingCallWhileFirstIsBusy(): void
@@ -413,7 +470,6 @@ final class WorkerLifeTest extends TestCase
     public function testPartialHeaderCannotHoldWorkerPastReservationAndExpireNextCall(): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getSwooleProcess());
         $slot = $this->registry->slot(0);
         $token = $slot->reserve(Deadline::after(2.0));
         self::assertNotNull($token);
@@ -430,10 +486,9 @@ final class WorkerLifeTest extends TestCase
         fclose($a);
     }
 
-    public function testWatchdogReclaimsReservationAfterCallerDiesBeforeConnecting(): void
+    public function testNextCallerTakesOverExpiredReservationAfterCallerDiesWithoutWatchdog(): void
     {
         $this->startServer();
-        $this->startChild($this->watchdog->getSwooleProcess());
         $slot = $this->registry->slot(0);
         $caller = new Process(static function () use ($slot): void {
             $slot->reserve(Deadline::after(5.0));
@@ -453,6 +508,71 @@ final class WorkerLifeTest extends TestCase
             $reply = $this->client(1.5)->pid();
         });
         self::assertSame($this->workerPid, $reply->result);
+    }
+
+    public function testOnlyOneProcessCanTakeOverAnExpiredReservation(): void
+    {
+        $slot = new WorkerSlot($this->directory . '/race.sock');
+        $slot->register(getmypid());
+        $old = $slot->reserve(Deadline::after(0.02));
+        self::assertNotNull($old);
+        usleep(30000);
+
+        $count = 6;
+        $ready = new Long();
+        $winners = new Long();
+        $winner = new Long();
+        for ($i = 0; $i < $count; ++$i) {
+            $this->startChild(new Process(static function () use ($slot, $count, $ready, $winners, $winner): void {
+                $ready->add(1);
+                $deadline = Deadline::after(2);
+                while ($ready->get() < $count && !$deadline->isExpired()) {
+                    usleep(100);
+                }
+                $token = $slot->reserve($deadline);
+                if ($token !== null) {
+                    $winner->set($token);
+                    $winners->add(1);
+                }
+            }, false, 0));
+        }
+        while ($this->children) {
+            $exit = Process::wait();
+            self::assertNotFalse($exit);
+            unset($this->children[$exit['pid']]);
+            self::assertSame(0, $exit['signal']);
+            self::assertSame(0, $exit['code']);
+        }
+        self::assertSame($count, $ready->get());
+        self::assertSame(1, $winners->get());
+        self::assertFalse($slot->cancel($old));
+        self::assertFalse($slot->accept($old));
+        self::assertTrue($slot->accept($winner->get()));
+    }
+
+    public function testWatchdogKillsExpiredExecutionButLeavesOtherReservationUntouched(): void
+    {
+        $this->startServer(workerNum: 2);
+        $other = $this->registry->slot(1);
+        $worker = new Worker($this->config, 1, $other);
+        $pid = $this->startChild($worker->getSwooleProcess());
+        $ready = Deadline::after(2);
+        while (!$other->isIdle() && !$ready->isExpired()) {
+            usleep(1000);
+        }
+        self::assertSame($pid, $other->pid());
+        $token = $other->reserve(Deadline::after(0.02));
+        self::assertNotNull($token);
+
+        $this->startChild($this->watchdog->getSwooleProcess());
+        $stream = $this->enqueue('hold', 0.3, true);
+        $this->waitForBlockedWorker();
+        $this->assertExit($this->workerPid);
+        fclose($stream);
+
+        // The watchdog has scanned both slots. Only a caller may replace the expired token.
+        self::assertTrue($other->isIdle());
+        self::assertTrue($other->cancel($token));
     }
 
     public function testWatchdogKillsExpiredTaskEvenIfCallerDied(): void
